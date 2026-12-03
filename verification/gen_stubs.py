@@ -49,6 +49,9 @@ public class Message {
     public Object obj;
     public int what;
     public void sendToTarget() {}
+    public static Message obtain() { return new Message(); }
+    public Bundle getData() { return null; }
+    public void setTarget(Handler handler) {}
 }
 """,
 "android/os/Build.java": """
@@ -64,7 +67,9 @@ public class Build {
 """,
 "android/os/Bundle.java": """
 package android.os;
-public class Bundle {}
+public class Bundle {
+    public String getString(String key) { return null; }
+}
 """,
 "android/os/Environment.java": """
 package android.os;
@@ -83,6 +88,7 @@ public class Handler {
     public boolean post(Runnable r) { return true; }
     public boolean postDelayed(Runnable r, long delayMillis) { return true; }
     public void removeCallbacks(Runnable r) {}
+    public void handleMessage(Message msg) {}
 }
 """,
 "android/os/Looper.java": """
@@ -295,6 +301,7 @@ public class DisplayMetrics { public float density; public int widthPixels; publ
 "android/util/Base64.java": """
 package android.util;
 public class Base64 {
+    public static final int DEFAULT = 0;
     public static final int NO_WRAP = 2;
     public static String encodeToString(byte[] input, int flags) {
         return java.util.Base64.getEncoder().encodeToString(input);
@@ -354,6 +361,11 @@ public class Uri {
     }
     public String getHost() { return null; }
     public String getScheme() { return null; }
+    public static String decode(String s) {
+        if (s == null) return null;
+        try { return java.net.URLDecoder.decode(s, "UTF-8"); }
+        catch (Exception e) { return s; }
+    }
     @Override public String toString() { return raw; }
 }
 """,
@@ -430,6 +442,10 @@ public class View {
     public void setOnClickListener(OnClickListener listener) {}
     public interface OnClickListener {
         void onClick(View v);
+    }
+    public void setOnLongClickListener(OnLongClickListener listener) {}
+    public interface OnLongClickListener {
+        boolean onLongClick(View v);
     }
     public int getWidth() { return 0; }
     public interface OnTouchListener {
@@ -896,6 +912,7 @@ public class CookieManager {
     public void flush() {}
     public void setAcceptCookie(boolean accept) {}
     public void setAcceptThirdPartyCookies(WebView webView, boolean accept) {}
+    public String getCookie(String url) { return null; }
 }
 """,
 "android/webkit/WebViewDatabase.java": """
@@ -917,6 +934,22 @@ public class WebView extends android.view.View {
     public void setWebViewClient(WebViewClient client) {}
     public void setWebChromeClient(WebChromeClient client) {}
     public void setDownloadListener(DownloadListener listener) {}
+    public HitTestResult getHitTestResult() { return null; }
+    public void requestFocusNodeHref(android.os.Message msg) {}
+    public static class HitTestResult {
+        public static final int UNKNOWN_TYPE = 0;
+        public static final int ANCHOR_TYPE = 1;
+        public static final int PHONE_TYPE = 2;
+        public static final int GEO_TYPE = 3;
+        public static final int EMAIL_TYPE = 4;
+        public static final int IMAGE_TYPE = 5;
+        public static final int IMAGE_ANCHOR_TYPE = 6;
+        public static final int SRC_ANCHOR_TYPE = 7;
+        public static final int SRC_IMAGE_ANCHOR_TYPE = 8;
+        public static final int EDIT_TEXT_TYPE = 9;
+        public int getType() { return 0; }
+        public String getExtra() { return null; }
+    }
     public void evaluateJavascript(String script, ValueCallback<String> resultCallback) {}
     public void loadUrl(String url) {}
     public String getUrl() { return null; }

@@ -87,7 +87,7 @@ public class MainActivity extends Activity {
     /** 心跳注入脚本。开头加了 __tkHb 短路守卫：已注入过就立刻返回，重复执行几乎零成本。 */
     private static final String HEARTBEAT_JS = "(function(){try{if(window.__tkHb)return;window.__tkHb=1;Object.defineProperty(document,'visibilityState',{get:function(){return 'visible';},configurable:true});Object.defineProperty(document,'hidden',{get:function(){return false;},configurable:true});Object.defineProperty(document,'hasFocus',{value:function(){return true;},configurable:true});window.hasFocus=function(){return true;};var block=function(e){e.stopImmediatePropagation();};window.addEventListener('visibilitychange',block,true);document.addEventListener('visibilitychange',block,true);window.addEventListener('webkitvisibilitychange',block,true);document.addEventListener('webkitvisibilitychange',block,true);window.addEventListener('blur',block,true);window.addEventListener('pagehide',block,true);if(document.webkitHidden!==undefined){Object.defineProperty(document,'webkitHidden',{get:function(){return false;},configurable:true});Object.defineProperty(document,'webkitVisibilityState',{get:function(){return 'visible';},configurable:true});}try{if(window.screen&&window.screen.orientation&&!window.__tkOrientHooked){window.__tkOrientHooked=true;screen.orientation.lock=function(){return Promise.resolve();};screen.orientation.unlock=function(){};}}catch(e2){}try{if(!window.__tkNetHooked){window.__tkNetHooked=true;var note=function(){try{if(window.TavernKeep&&window.TavernKeep.noteNetActivity){bridge.noteNetActivity();}}catch(en){}};if(window.fetch){var of=window.fetch;window.fetch=function(){note();return of.apply(this||window,arguments);};}if(window.XMLHttpRequest&&XMLHttpRequest.prototype&&XMLHttpRequest.prototype.open){var oxo=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(){note();return oxo.apply(this,arguments);};}}}catch(e3){}console.log('[TavernKeep] heartbeat js injected');}catch(e){console.log('[TavernKeep] inject error',e);}})();";
 
-    private static final String BLOB_DOWNLOAD_JS = "(function(){try{if(window.__tkBlobHooked)return;window.__tkBlobHooked=true;var blobMap={};var origCreate=window.URL.createObjectURL;window.URL.createObjectURL=function(obj){var url=origCreate.call(this,obj);if(obj instanceof Blob)blobMap[url]=obj;return url;};var origRevoke=window.URL.revokeObjectURL;window.URL.revokeObjectURL=function(url){delete blobMap[url];origRevoke.call(this,url);};function saveBase64(name,mime,base64){if(window.TavernKeep&&window.TavernKeep.saveBlob){bridge.saveBlob(name,mime,base64);}}document.addEventListener('click',function(e){var a=e.target.closest('a');if(!a||!a.download)return;e.preventDefault();e.stopPropagation();var name=a.download||'download';var href=a.href;if(href.startsWith('blob:')){var blob=blobMap[href];if(blob){var r=new FileReader();r.onload=function(){saveBase64(name,blob.type||'application/octet-stream',r.result.split(',')[1]);};r.readAsDataURL(blob);}else{fetch(href).then(function(r){return r.blob();}).then(function(b){var fr=new FileReader();fr.onload=function(){saveBase64(name,b.type||'application/octet-stream',fr.result.split(',')[1]);};fr.readAsDataURL(b);});}}},true);console.log('[TavernKeep] blob download hook injected');}catch(e){console.log('[TavernKeep] blob hook error',e);}})();";
+    private static final String BLOB_DOWNLOAD_JS = "(function(){try{if(window.__tkBlobHooked)return;window.__tkBlobHooked=1;var blobMap={};var origCreate=window.URL.createObjectURL;window.URL.createObjectURL=function(obj){var url=origCreate.call(this,obj);try{if(obj instanceof Blob)blobMap[url]=obj;}catch(e){}return url;};var origRevoke=window.URL.revokeObjectURL;window.URL.revokeObjectURL=function(url){try{delete blobMap[url];}catch(e){}return origRevoke.call(this,url);};function canSave(){return !!(window.TavernKeep&&window.TavernKeep.saveBlob);}function send(name,mime,b64){if(!canSave())return false;try{bridge.saveBlob(name,mime,b64);return true;}catch(e){return false;}}function sendBlob(name,blob){if(!blob||!canSave())return false;try{var r=new FileReader();r.onload=function(){try{var s=String(r.result);var i=s.indexOf(',');send(name,blob.type||'application/octet-stream',i>=0?s.slice(i+1):'');}catch(e){}};r.readAsDataURL(blob);return true;}catch(e){return false;}}function handle(a){if(!a||!a.download)return false;var name=a.download||'download';var href=a.href||'';if(href.indexOf('blob:')===0){var b=blobMap[href];if(b)return sendBlob(name,b);if(!canSave())return false;try{fetch(href).then(function(r){return r.blob();}).then(function(bb){sendBlob(name,bb);});return true;}catch(e){return false;}}if(href.indexOf('data:')===0){var i=href.indexOf(',');if(i<0)return false;var meta=href.slice(5,i);if(meta.indexOf('base64')<0)return false;var mime=meta.split(';')[0]||'application/octet-stream';return send(name,mime,href.slice(i+1));}return false;}document.addEventListener('click',function(e){var t=e.target;if(!t||!t.closest)return;var a=t.closest('a');if(!a||!a.download)return;if(handle(a)){e.preventDefault();e.stopPropagation();}},true);try{var AC=window.HTMLAnchorElement?HTMLAnchorElement.prototype:null;if(AC&&AC.click&&!AC.__tkPatched){AC.__tkPatched=1;var origClick=AC.click;AC.click=function(){try{if(this.download&&handle(this))return;}catch(e){}return origClick.apply(this,arguments);};}}catch(e2){}console.log('[TavernKeep] download hook injected');}catch(e){console.log('[TavernKeep] download hook error',e);}})();";
 
     /** 两段脚本合并成一次 evaluateJavascript，把跨进程 IPC 次数减半。 */
     /**
@@ -734,13 +734,31 @@ public class MainActivity extends Activity {
                         done = true;
                         Uri target = request.getUrl();
                         String url = target == null ? EMPTY : target.toString();
-                        if (UrlKit.isLoginHost(url, host.loginHosts)) {
-                            PerfLog.i(TAG, "login popup -> main view: "
+                        String scheme = target == null || target.getScheme() == null
+                                ? EMPTY : target.getScheme().toLowerCase(Locale.ROOT);
+                        WebView main = host.webView;
+                        if (target == null || main == null) {
+                            finish.run();
+                            return true;
+                        }
+                        // 页面内生成的 blob:/data: 地址没有可交给系统的打开方式，
+                        // 放进主页面又等于把整个酒馆导航走，只能丢弃。
+                        boolean inline = "blob".equals(scheme) || "data".equals(scheme)
+                                || "about".equals(scheme);
+                        if (inline) {
+                            PerfLog.w(TAG, "popup dropped (inline url): " + TextKit.shortUrl(url));
+                        } else if (UrlKit.isLoginHost(url, host.loginHosts)
+                                || UrlKit.isSameSite(url, host.serverUrl)) {
+                            PerfLog.i(TAG, "popup -> main view: " + TextKit.shortUrl(url));
+                            main.loadUrl(url);
+                        } else if (host.openExternal) {
+                            PerfLog.i(TAG, "popup -> external: " + TextKit.shortUrl(url));
+                            host.openExternalUrl(target);
+                        } else {
+                            // 用户关掉了外抛：站外页面也在壳内开
+                            PerfLog.i(TAG, "popup stays inside (setting off): "
                                     + TextKit.shortUrl(url));
-                            WebView main = host.webView;
-                            if (main != null) {
-                                main.loadUrl(url);
-                            }
+                            main.loadUrl(url);
                         }
                         finish.run();
                         return true;
@@ -799,6 +817,45 @@ public class MainActivity extends Activity {
             public void onDownloadStart(String url, String userAgent2, String contentDisposition,
                                         String mimeType, long contentLength) {
                 MainActivity.this.downloadToLocal(url, contentDisposition, mimeType);
+            }
+        });
+        // 长按图片：WebView 自身不带"保存图片"菜单，这里补一个。
+        // 只在命中图片时消费事件，长按文字仍走系统的选择/复制。
+        this.webView.setOnLongClickListener(new View.OnLongClickListener() {
+            @Override
+            public boolean onLongClick(View v) {
+                WebView wv = (WebView) v;
+                WebView.HitTestResult hit = wv.getHitTestResult();
+                if (hit == null) {
+                    return false;
+                }
+                int type = hit.getType();
+                if (type == WebView.HitTestResult.IMAGE_TYPE) {
+                    String src = hit.getExtra();
+                    if (src == null || src.isEmpty()) {
+                        return false;
+                    }
+                    showImageSaveDialog(src);
+                    return true;
+                }
+                if (type == WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE) {
+                    // 图片外面套了链接时，getExtra() 拿到的是链接地址，
+                    // 真正的图片 src 只能异步取。
+                    Message msg = Message.obtain();
+                    msg.setTarget(new Handler() {
+                        @Override
+                        public void handleMessage(Message message) {
+                            Bundle data = message == null ? null : message.getData();
+                            String src = data == null ? null : data.getString("src");
+                            if (src != null && !src.isEmpty()) {
+                                showImageSaveDialog(src);
+                            }
+                        }
+                    });
+                    wv.requestFocusNodeHref(msg);
+                    return true;
+                }
+                return false;
             }
         });
 
@@ -1801,9 +1858,7 @@ public class MainActivity extends Activity {
          */
         @Override
         public boolean shouldOverrideUrlLoading(WebView webView, WebResourceRequest request) {
-            // 只拦主框架导航：跨域 iframe（视频嵌入、扩展面板）必须留在 WebView 里，
-            // 一律外抛会把这些功能直接废掉。
-            if (request == null || !request.isForMainFrame()) {
+            if (request == null) {
                 return false;
             }
             Uri uri = request.getUrl();
@@ -1811,10 +1866,31 @@ public class MainActivity extends Activity {
                 return false;
             }
             String scheme = uri.getScheme().toLowerCase(Locale.ROOT);
+            if (!request.isForMainFrame()) {
+                // 跨域 iframe（视频嵌入、扩展面板）默认留在 WebView 里。
+                // 但 iframe 里用户主动点的外链不能把面板本身顶成一个网页：
+                // 只处理带手势的导航，脚本自己发起的跳转一概放过。
+                if (!request.hasGesture()) {
+                    return false;
+                }
+                String subUrl = uri.toString();
+                if (!"http".equals(scheme) && !"https".equals(scheme)) {
+                    return MainActivity.this.openExternalUrl(uri);
+                }
+                if (sameServerOrigin(subUrl)
+                        || UrlKit.isSameSite(subUrl, MainActivity.this.serverUrl)
+                        || UrlKit.isLoginHost(subUrl, MainActivity.this.loginHosts)) {
+                    return false;
+                }
+                if (!MainActivity.this.openExternal) {
+                    return false;
+                }
+                return MainActivity.this.openExternalUrl(uri);
+            }
             if (!"http".equals(scheme) && !"https".equals(scheme)) {
                 // intent://、market://、weixin:// 这类只能交给系统：留在 WebView
                 // 里既不会打开对应应用，也换不来任何可用的页面。
-                return openExternally(uri);
+                return MainActivity.this.openExternalUrl(uri);
             }
             String url = uri.toString();
             if (sameServerOrigin(url)) {
@@ -1839,21 +1915,7 @@ public class MainActivity extends Activity {
                         + TextKit.shortUrl(url));
                 return false;
             }
-            return openExternally(uri);
-        }
-
-        /** 用系统浏览器/对应应用打开链接，返回 true 表示这次导航已被消费。 */
-        private boolean openExternally(Uri uri) {
-            // 成功外抛也要留痕：用户反馈"怎么跳出去了"时，没有这条日志就只能猜
-            PerfLog.i(TAG, "open externally: " + TextKit.shortUrl(uri.toString()));
-            try {
-                startActivity(new Intent(Intent.ACTION_VIEW, uri));
-            } catch (Exception e) {
-                PerfLog.w(TAG, "cannot open external url: " + TextKit.shortUrl(uri.toString()));
-                Toast.makeText(MainActivity.this, "没有可以打开该链接的应用",
-                        Toast.LENGTH_SHORT).show();
-            }
-            return true;
+            return MainActivity.this.openExternalUrl(uri);
         }
 
         @Override
@@ -2139,6 +2201,22 @@ public class MainActivity extends Activity {
             }
             return true;
         }
+    }
+
+    /** 用系统浏览器/对应应用打开链接，返回 true 表示这次导航已被消费。 */
+    boolean openExternalUrl(Uri uri) {
+        if (uri == null) {
+            return true;
+        }
+        // 成功外抛也要留痕：用户反馈"怎么跳出去了"时，没有这条日志就只能猜
+        PerfLog.i(TAG, "open externally: " + TextKit.shortUrl(uri.toString()));
+        try {
+            startActivity(new Intent(Intent.ACTION_VIEW, uri));
+        } catch (Exception e) {
+            PerfLog.w(TAG, "cannot open external url: " + TextKit.shortUrl(uri.toString()));
+            Toast.makeText(this, "没有可以打开该链接的应用", Toast.LENGTH_SHORT).show();
+        }
+        return true;
     }
 
     private String getServerUrl() {
@@ -3745,6 +3823,89 @@ public class MainActivity extends Activity {
         }, "tk-update-dl").start();
     }
 
+    /** 长按图片后的确认框：避免误触直接往下载目录写文件。 */
+    private void showImageSaveDialog(final String src) {
+        String shown = src.startsWith("data:") ? "内嵌图片数据" : TextKit.shortUrl(src);
+        new AlertDialog.Builder(this)
+                .setTitle("保存图片")
+                .setMessage(shown)
+                .setPositiveButton("保存到下载", new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        saveImage(src);
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void saveImage(final String src) {
+        String url = resolveImageUrl(src);
+        if (url == null) {
+            Toast.makeText(this, "这张图片取不到可下载的地址", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        downloadToLocal(url, null, null);
+    }
+
+    /** 把长按拿到的图片地址补成绝对地址；认不出来返回 null。 */
+    private String resolveImageUrl(String src) {
+        if (src == null) {
+            return null;
+        }
+        String s = src.trim();
+        if (s.isEmpty()) {
+            return null;
+        }
+        if (s.startsWith("data:") || s.startsWith("blob:")) {
+            return s.startsWith("data:") ? s : null;
+        }
+        if (s.startsWith("http://") || s.startsWith("https://")) {
+            return s;
+        }
+        if (s.startsWith("//")) {
+            return "https:" + s;
+        }
+        if (s.startsWith("/")) {
+            String origin = UrlKit.originOf(this.serverUrl);
+            return origin.isEmpty() ? null : origin + s;
+        }
+        // 相对路径：按服务器根目录补全
+        String base = getServerUrl();
+        return base.isEmpty() ? null : base + s;
+    }
+
+    /** data: URL 直接解码落盘（页面里的小文件导出常走这条路）。 */
+    private String saveDataUrlToLocal(String dataUrl, String fallbackMime) throws IOException {
+        int comma = dataUrl.indexOf(',');
+        if (comma < 0) {
+            throw new IOException("数据格式不正确");
+        }
+        String meta = dataUrl.substring(5, comma);
+        String payload = dataUrl.substring(comma + 1);
+        boolean base64 = meta.toLowerCase(Locale.ROOT).contains("base64");
+        String mime = fallbackMime;
+        int semi = meta.indexOf(';');
+        if (semi > 0) {
+            mime = meta.substring(0, semi);
+        }
+        if (mime == null || mime.isEmpty()) {
+            mime = "application/octet-stream";
+        }
+        byte[] data;
+        try {
+            data = base64 ? Base64.decode(payload, Base64.DEFAULT)
+                    : Uri.decode(payload).getBytes(StandardCharsets.UTF_8);
+        } catch (Exception e) {
+            throw new IOException("数据解码失败");
+        }
+        String ext = TextKit.extensionFromMime(mime);
+        String name = "download-" + System.currentTimeMillis()
+                + (ext == null ? "" : "." + ext);
+        saveStreamToDownloads(name, mime, new ByteArrayInputStream(data));
+        return TextKit.sanitizeFileName(name);
+    }
+
     /** 下载走独立线程，边下边写盘，不再把整个文件读进内存（聊天记录导出可能几十 MB）。 */
     private void downloadToLocal(final String url, final String contentDisposition,
                                  final String mimeType) {
@@ -3754,9 +3915,27 @@ public class MainActivity extends Activity {
                 InputStream in = null;
                 try {
                     PerfLog.i(TAG, "download start: " + TextKit.shortUrl(url));
+                    if (url != null && url.startsWith("data:")) {
+                        final String dataName = saveDataUrlToLocal(url, mimeType);
+                        PerfLog.i(TAG, "download done (data url): " + dataName);
+                        runOnUiThread(new Runnable() {
+                            @Override
+                            public void run() {
+                                Toast.makeText(MainActivity.this,
+                                        "已保存到下载/SillyTavern：" + dataName,
+                                        Toast.LENGTH_SHORT).show();
+                            }
+                        });
+                        return;
+                    }
+                    String cookie = null;
+                    try {
+                        cookie = CookieManager.getInstance().getCookie(url);
+                    } catch (Exception ignored) {
+                    }
                     in = MainActivity.this.cacheManager.fetchStream(url, "GET",
                             MainActivity.this.userAgent,
-                            MainActivity.this.authUser, MainActivity.this.authPass);
+                            MainActivity.this.authUser, MainActivity.this.authPass, cookie);
                     final String name = TextKit.guessFileName(url, contentDisposition, mimeType);
                     saveStreamToDownloads(name, mimeType, in);
                     PerfLog.i(TAG, "download done: " + name);

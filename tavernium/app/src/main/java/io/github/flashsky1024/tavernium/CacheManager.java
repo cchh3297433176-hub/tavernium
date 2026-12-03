@@ -969,7 +969,22 @@ public class CacheManager {
     /** 直连下载（供"保存到下载目录"使用），不经缓存、不整包进内存。 */
     public InputStream fetchStream(String url, String method, String userAgent,
                                    String user, String pass) throws IOException {
+        return fetchStream(url, method, userAgent, user, pass, null);
+    }
+
+    /**
+     * 同 {@link #fetchStream(String, String, String, String, String)}，额外带上 WebView 的 Cookie。
+     *
+     * <p>酒馆用账号登录时，图片和导出接口认的是 Cookie 而不是 Basic 认证；
+     * 原生下载线程自己发请求，不带 Cookie 就会拿到 401。Cookie 由调用方从
+     * CookieManager 取，这里只负责挂到头。</p>
+     */
+    public InputStream fetchStream(String url, String method, String userAgent,
+                                   String user, String pass, String cookie) throws IOException {
         HttpURLConnection conn = openConnection(url, userAgent, user, pass);
+        if (cookie != null && !cookie.isEmpty()) {
+            conn.setRequestProperty("Cookie", cookie);
+        }
         if (method != null && !method.isEmpty()) {
             conn.setRequestMethod(method);
         }
