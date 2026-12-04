@@ -53,7 +53,9 @@ jobs:
         working-directory: tavernium
         run: |
           chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon --stacktrace
+          ./gradlew assembleDebug --no-daemon --stacktrace \
+            -PtkVersionCode=${{ 6700 + github.run_number }} \
+            -PtkVersionName=2.1.0-whale.${{ github.run_number }}
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
