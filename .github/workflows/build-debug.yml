@@ -35,6 +35,20 @@ jobs:
           yes | sdkmanager --licenses >/dev/null || true
           sdkmanager "platforms;android-36" "build-tools;36.0.0" "platform-tools"
 
+      - name: Prepare signing key
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: |
+          mkdir -p tavernium/keystore
+          echo "$KEYSTORE_B64" | base64 -d > tavernium/keystore/whale.jks
+          cat > tavernium/keystore.properties <<EOF
+          storeFile=keystore/whale.jks
+          storePassword=$KEYSTORE_PASSWORD
+          keyAlias=whale
+          keyPassword=$KEYSTORE_PASSWORD
+          EOF
+
       - name: Gradle build (debug)
         working-directory: tavernium
         run: |
