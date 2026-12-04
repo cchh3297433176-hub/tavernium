@@ -37,6 +37,16 @@ android {
                 keyPassword keystoreProps['keyPassword']
             }
         }
+        // 自建版固定签名：debug 包也用它。签名一变，覆盖安装就会被系统拒绝，
+        // 而且必须卸载重装、本地数据全丢——所以这把 key 必须长期保存。
+        whale {
+            if (keystorePropsFile.exists()) {
+                storeFile rootProject.file(keystoreProps['storeFile'])
+                storePassword keystoreProps['storePassword']
+                keyAlias keystoreProps['keyAlias']
+                keyPassword keystoreProps['keyPassword']
+            }
+        }
     }
 
     buildTypes {
@@ -46,6 +56,10 @@ android {
             applicationIdSuffix '.debug'
             versionNameSuffix '-debug'
             manifestPlaceholders = [appLabel: 'Tavernium Dev']
+            // 有固定密钥时用它签名，保证以后的新包能直接覆盖安装、保留本地数据
+            if (keystorePropsFile.exists()) {
+                signingConfig signingConfigs.whale
+            }
         }
         release {
             // R8 代码压缩/混淆 + 资源压缩
