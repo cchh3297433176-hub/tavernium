@@ -51,11 +51,13 @@ jobs:
 
       - name: Gradle build (debug)
         working-directory: tavernium
+        env:
+          RUN_NUMBER: ${{ github.run_number }}
         run: |
           chmod +x gradlew
           ./gradlew assembleDebug --no-daemon --stacktrace \
-            -PtkVersionCode=${{ 6700 + github.run_number }} \
-            -PtkVersionName=2.1.0-whale.${{ github.run_number }}
+            -PtkVersionCode=$((6700 + RUN_NUMBER)) \
+            -PtkVersionName=2.1.0-whale.${RUN_NUMBER}
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
