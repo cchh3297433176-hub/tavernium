@@ -99,6 +99,8 @@ def main():
                                      app / "app/src/main/assets/reply-notifications.js"], 30)
     run("download_hook_test", ["node", here / "test/download_hook_test.js",
                                app / "app/src/main/assets/download-hook.js"], 30)
+    run("st_exports_test", ["node", here / "test/st_exports_test.js",
+                            app / "app/src/main/assets/download-hook.js"], 30)
     run("injected_bridge_test", ["node", here / "test/injected_bridge_test.js",
                                  tmp / "injected_bridge.js"], 30)
     (out / "summary.json").write_text(json.dumps(summaries, ensure_ascii=False, indent=2), encoding="utf-8")

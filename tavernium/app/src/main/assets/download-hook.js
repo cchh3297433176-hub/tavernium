@@ -109,9 +109,10 @@
             if (!target || !target.closest) return;
             var anchor = target.closest('a');
             if (!anchor || !anchor.download) return;
+            // 只拦默认行为：页面自己在 click 上挂的处理（埋点、状态更新）照常跑，
+            // 我们只负责不让它落到浏览器的下载流程里。
             if (handle(win, anchor)) {
                 event.preventDefault();
-                event.stopPropagation();
             }
         };
     }
