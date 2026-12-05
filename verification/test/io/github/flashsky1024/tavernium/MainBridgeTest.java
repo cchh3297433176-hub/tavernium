@@ -27,6 +27,9 @@ public final class MainBridgeTest {
         set(activity, "prefs", prefs);
         set(activity, "replyScript", Files.readString(Path.of(System.getProperty("tk.appSrc"),
                 "app/src/main/assets/reply-notifications.js")));
+        // 下载钩子从 assets 读进来：拼进闭包后必须仍是合法 JS，由 node 侧解析验证
+        set(activity, "downloadScript", Files.readString(Path.of(System.getProperty("tk.appSrc"),
+                "app/src/main/assets/download-hook.js")));
         BridgeSession session = (BridgeSession) field("bridgeSession").get(activity);
         Method inject = MainActivity.class.getDeclaredMethod("injectScripts", WebView.class);
         inject.setAccessible(true);
@@ -36,6 +39,8 @@ public final class MainBridgeTest {
         session.beginDocument(url, url);
         inject.invoke(activity, view);
         check("真实 Activity 能拼装脚本", view.script != null && view.script.contains("replyReady"));
+        check("注入串里带上了下载钩子",
+                view.script.contains("__tkResolveDownload") && view.script.contains("__tkBlobHooked"));
         Files.writeString(Path.of(System.getProperty("java.io.tmpdir"), "injected_bridge.js"), view.script);
         TestView foreign = new TestView("https://other.example.com/");
         inject.invoke(activity, foreign);

@@ -97,6 +97,8 @@ def main():
             run(name, ["node", here / "test" / (name + ".js"), script], 120)
     run("reply_notifications_test", ["node", here / "test/reply_notifications_test.js",
                                      app / "app/src/main/assets/reply-notifications.js"], 30)
+    run("download_hook_test", ["node", here / "test/download_hook_test.js",
+                               app / "app/src/main/assets/download-hook.js"], 30)
     run("injected_bridge_test", ["node", here / "test/injected_bridge_test.js",
                                  tmp / "injected_bridge.js"], 30)
     (out / "summary.json").write_text(json.dumps(summaries, ensure_ascii=False, indent=2), encoding="utf-8")

@@ -1,0 +1,288 @@
+// 页面内下载接管：<a download> 指向 blob:/data: 的那些。
+//
+// WebView 自己没有 blob: 下载器。这类点击会落到 DownloadListener，被当成网络地址
+// 去请求，最后变成「下载失败：unknown protocol: blob」。
+//
+// 还有一层更麻烦的：酒馆助手（JS-Slash-Runner）把脚本跑在同源 iframe 里，API 管理器
+// 的「导出」就是在那儿 createElement('a') + a.click() 的。顶层 document 上装的 hook
+// 碰不到那个 document，所以必须把同一套 hook 装进每个同源子框架——srcdoc / blob
+// iframe 都继承父页面的源，contentWindow 可以直接访问。
+//
+// 本文件由 MainActivity.injectScripts 拼进带认证闭包的注入串里，因此可以直接用
+// 闭包内的 bridge.saveBlob，token 不暴露到 window。
+(function () {
+    if (window.__tkBlobHooked) return;
+    window.__tkBlobHooked = 1;
+
+    // 与原生侧 MAX_BLOB_BASE64_CHARS 保持一致：base64 是原文的 4/3
+    var MAX_B64 = 64 * 1024 * 1024;
+    // blob: URL -> {blob, win}：win 是创建它的 realm，读文件要用同一个 realm 的 FileReader
+    var blobMap = {};
+
+    function canSave() {
+        return !!(window.TavernKeep && window.TavernKeep.saveBlob);
+    }
+
+    function save(name, mime, b64) {
+        if (!canSave() || !b64 || b64.length > MAX_B64) return false;
+        try {
+            bridge.saveBlob(name, mime, b64);
+            return true;
+        } catch (e) {
+            return false;
+        }
+    }
+
+    /** 用创建该 blob 的那个 realm 的 FileReader 读，跨 realm 的 Blob 不能混用。 */
+    function saveBlob(win, name, blob) {
+        if (!blob) return false;
+        try {
+            var Reader = (win && win.FileReader) || FileReader;
+            var reader = new Reader();
+            reader.onload = function () {
+                try {
+                    var text = String(reader.result);
+                    var comma = text.indexOf(',');
+                    save(name, blob.type || 'application/octet-stream',
+                        comma >= 0 ? text.slice(comma + 1) : '');
+                } catch (e) {
+                }
+            };
+            reader.readAsDataURL(blob);
+            return true;
+        } catch (e) {
+            return false;
+        }
+    }
+
+    function saveData(name, href) {
+        var comma = href.indexOf(',');
+        if (comma < 0) return false;
+        var meta = href.slice(5, comma);
+        if (meta.indexOf('base64') < 0) return false;
+        var mime = meta.split(';')[0] || 'application/octet-stream';
+        return save(name, mime, href.slice(comma + 1));
+    }
+
+    /** 早于本脚本创建的 blob URL 没进表，只能在该框架里重新取一次。 */
+    function fetchInto(win, name, href) {
+        try {
+            var target = (win && win.fetch) ? win : window;
+            target.fetch(href).then(function (response) {
+                return response.blob();
+            }).then(function (blob) {
+                saveBlob(win, name, blob);
+            });
+            return true;
+        } catch (e) {
+            return false;
+        }
+    }
+
+    /** 接住一个带 download 属性的 <a>；接住了返回 true，调用方负责 preventDefault。 */
+    function handle(win, anchor) {
+        if (!anchor || !anchor.download) return false;
+        var name = anchor.download || 'download';
+        var href = anchor.href || '';
+        if (href.indexOf('data:') === 0) return saveData(name, href);
+        if (href.indexOf('blob:') !== 0) return false;
+        var entry = blobMap[href];
+        if (entry) return saveBlob(entry.win || win, name, entry.blob);
+        return fetchInto(win, name, href);
+    }
+
+    function docOf(win) {
+        try {
+            if (win && win.document) return win.document;
+        } catch (e) {
+        }
+        try {
+            if (win === window) return document;
+        } catch (e) {
+        }
+        return null;
+    }
+
+    function onDocumentClick(win) {
+        return function (event) {
+            var target = event && event.target;
+            if (!target || !target.closest) return;
+            var anchor = target.closest('a');
+            if (!anchor || !anchor.download) return;
+            if (handle(win, anchor)) {
+                event.preventDefault();
+                event.stopPropagation();
+            }
+        };
+    }
+
+    /** 在某个 realm 里登记 createObjectURL，省掉导出时再回读一次的开销。 */
+    function patchBlobUrls(win) {
+        try {
+            var urls = win && win.URL;
+            var create = urls && urls.createObjectURL;
+            if (typeof create === 'function' && !urls.__tkDlCreate) {
+                urls.__tkDlCreate = 1;
+                urls.createObjectURL = function (object) {
+                    var url = create.call(this, object);
+                    try {
+                        // 优先用该 realm 的 Blob；测试沙箱里 Blob 只挂在全局上
+                        var ctor = (win && win.Blob) || (typeof Blob !== 'undefined' ? Blob : null);
+                        if (ctor && object instanceof ctor) {
+                            blobMap[url] = {blob: object, win: win};
+                        }
+                    } catch (e) {
+                    }
+                    return url;
+                };
+            }
+            var revoke = urls && urls.revokeObjectURL;
+            if (typeof revoke === 'function' && !urls.__tkDlRevoke) {
+                urls.__tkDlRevoke = 1;
+                urls.revokeObjectURL = function (url) {
+                    // 只删表项，不动已经交给 FileReader 的 Blob 引用
+                    try {
+                        delete blobMap[url];
+                    } catch (e) {
+                    }
+                    return revoke.call(this, url);
+                };
+            }
+        } catch (e) {
+        }
+    }
+
+    /**
+     * 把 hook 装进一个窗口。
+     *
+     * <p>原型上的 click 覆盖挂在 realm 上，document 换了也不会掉；document 上的
+     * 捕获监听则按文档重新挂——srcdoc 框架从 about:blank 换到真实文档时会重建。</p>
+     */
+    function install(win) {
+        if (!win) return;
+        patchBlobUrls(win);
+        try {
+            var proto = win.HTMLAnchorElement && win.HTMLAnchorElement.prototype;
+            if (proto && typeof proto.click === 'function' && !proto.__tkDlPatched) {
+                proto.__tkDlPatched = 1;
+                var original = proto.click;
+                proto.click = function () {
+                    try {
+                        if (this.download && handle(win, this)) return;
+                    } catch (e) {
+                    }
+                    return original.apply(this, arguments);
+                };
+            }
+        } catch (e) {
+        }
+        try {
+            var doc = docOf(win);
+            if (doc && doc.addEventListener && doc.__tkDlDoc !== 1) {
+                doc.__tkDlDoc = 1;
+                doc.addEventListener('click', onDocumentClick(win), true);
+            }
+        } catch (e) {
+        }
+    }
+
+    /** 递归进子框架：酒馆助手的脚本跑在 iframe 里，导出也在那儿点。 */
+    function scanDocument(doc, depth) {
+        if (!doc || depth > 4) return;
+        var frames;
+        try {
+            frames = doc.querySelectorAll('iframe, frame');
+        } catch (e) {
+            return;
+        }
+        for (var i = 0; i < frames.length; i++) {
+            var frame = frames[i];
+            var child = null;
+            try {
+                child = frame.contentWindow;
+            } catch (e) {
+            }
+            if (child) {
+                install(child);
+                try {
+                    scanDocument(child.document, depth + 1);
+                } catch (e) {
+                }
+            }
+            // 框架里的文档是后加载的：srcdoc 落地时窗口换过一次，装完还得再来一遍
+            try {
+                if (frame.__tkDlLoad !== 1) {
+                    frame.__tkDlLoad = 1;
+                    frame.addEventListener('load', function () {
+                        try {
+                            install(this.contentWindow);
+                            scanDocument(this.contentWindow.document, 1);
+                        } catch (e) {
+                        }
+                    });
+                }
+            } catch (e) {
+            }
+        }
+    }
+
+    function scanFrames() {
+        try {
+            scanDocument(document, 0);
+        } catch (e) {
+        }
+    }
+
+    install(window);
+
+    /**
+     * 原生兜底入口：DownloadListener 收到 blob: 地址时调这里把字节要回去。
+     *
+     * <p>正常路径下走不到——点击在页面里就被接住了。只有框架还没装好 hook、
+     * 或者锚点是别的方式触发时才会落到这里，比直接报「unknown protocol」好。</p>
+     */
+    window.__tkResolveDownload = function (url, name) {
+        if (typeof url !== 'string') return false;
+        name = name || 'download';
+        if (url.indexOf('data:') === 0) return saveData(name, url);
+        if (url.indexOf('blob:') !== 0) return false;
+        var entry = blobMap[url];
+        if (entry) return saveBlob(entry.win || window, name, entry.blob);
+        return fetchInto(window, name, url);
+    };
+
+    scanFrames();
+
+    // 子框架是打开面板时才创建的：DOM 一变就补装一次，节流到最多每 300ms 一次
+    var scanPending = false;
+    function scheduleScan() {
+        if (scanPending) return;
+        scanPending = true;
+        try {
+            setTimeout(function () {
+                scanPending = false;
+                scanFrames();
+            }, 300);
+        } catch (e) {
+            scanPending = false;
+        }
+    }
+
+    try {
+        if (typeof MutationObserver === 'function' && document.documentElement) {
+            new MutationObserver(scheduleScan).observe(document.documentElement, {
+                childList: true,
+                subtree: true
+            });
+        }
+    } catch (e) {
+    }
+    try {
+        if (typeof setInterval === 'function') {
+            setInterval(scanFrames, 3000);
+        }
+    } catch (e) {
+    }
+
+    console.log('[TavernKeep] download hook injected');
+})();

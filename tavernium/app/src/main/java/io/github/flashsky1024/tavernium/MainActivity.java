@@ -87,9 +87,6 @@ public class MainActivity extends Activity {
     /** 心跳注入脚本。开头加了 __tkHb 短路守卫：已注入过就立刻返回，重复执行几乎零成本。 */
     private static final String HEARTBEAT_JS = "(function(){try{if(window.__tkHb)return;window.__tkHb=1;Object.defineProperty(document,'visibilityState',{get:function(){return 'visible';},configurable:true});Object.defineProperty(document,'hidden',{get:function(){return false;},configurable:true});Object.defineProperty(document,'hasFocus',{value:function(){return true;},configurable:true});window.hasFocus=function(){return true;};var block=function(e){e.stopImmediatePropagation();};window.addEventListener('visibilitychange',block,true);document.addEventListener('visibilitychange',block,true);window.addEventListener('webkitvisibilitychange',block,true);document.addEventListener('webkitvisibilitychange',block,true);window.addEventListener('blur',block,true);window.addEventListener('pagehide',block,true);if(document.webkitHidden!==undefined){Object.defineProperty(document,'webkitHidden',{get:function(){return false;},configurable:true});Object.defineProperty(document,'webkitVisibilityState',{get:function(){return 'visible';},configurable:true});}try{if(window.screen&&window.screen.orientation&&!window.__tkOrientHooked){window.__tkOrientHooked=true;screen.orientation.lock=function(){return Promise.resolve();};screen.orientation.unlock=function(){};}}catch(e2){}try{if(!window.__tkNetHooked){window.__tkNetHooked=true;var note=function(){try{if(window.TavernKeep&&window.TavernKeep.noteNetActivity){bridge.noteNetActivity();}}catch(en){}};if(window.fetch){var of=window.fetch;window.fetch=function(){note();return of.apply(this||window,arguments);};}if(window.XMLHttpRequest&&XMLHttpRequest.prototype&&XMLHttpRequest.prototype.open){var oxo=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(){note();return oxo.apply(this,arguments);};}}}catch(e3){}console.log('[TavernKeep] heartbeat js injected');}catch(e){console.log('[TavernKeep] inject error',e);}})();";
 
-    private static final String BLOB_DOWNLOAD_JS = "(function(){try{if(window.__tkBlobHooked)return;window.__tkBlobHooked=1;var blobMap={};var origCreate=window.URL.createObjectURL;window.URL.createObjectURL=function(obj){var url=origCreate.call(this,obj);try{if(obj instanceof Blob)blobMap[url]=obj;}catch(e){}return url;};var origRevoke=window.URL.revokeObjectURL;window.URL.revokeObjectURL=function(url){try{delete blobMap[url];}catch(e){}return origRevoke.call(this,url);};function canSave(){return !!(window.TavernKeep&&window.TavernKeep.saveBlob);}function send(name,mime,b64){if(!canSave())return false;try{bridge.saveBlob(name,mime,b64);return true;}catch(e){return false;}}function sendBlob(name,blob){if(!blob||!canSave())return false;try{var r=new FileReader();r.onload=function(){try{var s=String(r.result);var i=s.indexOf(',');send(name,blob.type||'application/octet-stream',i>=0?s.slice(i+1):'');}catch(e){}};r.readAsDataURL(blob);return true;}catch(e){return false;}}function handle(a){if(!a||!a.download)return false;var name=a.download||'download';var href=a.href||'';if(href.indexOf('blob:')===0){var b=blobMap[href];if(b)return sendBlob(name,b);if(!canSave())return false;try{fetch(href).then(function(r){return r.blob();}).then(function(bb){sendBlob(name,bb);});return true;}catch(e){return false;}}if(href.indexOf('data:')===0){var i=href.indexOf(',');if(i<0)return false;var meta=href.slice(5,i);if(meta.indexOf('base64')<0)return false;var mime=meta.split(';')[0]||'application/octet-stream';return send(name,mime,href.slice(i+1));}return false;}document.addEventListener('click',function(e){var t=e.target;if(!t||!t.closest)return;var a=t.closest('a');if(!a||!a.download)return;if(handle(a)){e.preventDefault();e.stopPropagation();}},true);try{var AC=window.HTMLAnchorElement?HTMLAnchorElement.prototype:null;if(AC&&AC.click&&!AC.__tkPatched){AC.__tkPatched=1;var origClick=AC.click;AC.click=function(){try{if(this.download&&handle(this))return;}catch(e){}return origClick.apply(this,arguments);};}}catch(e2){}console.log('[TavernKeep] download hook injected');}catch(e){console.log('[TavernKeep] download hook error',e);}})();";
-
-    /** 两段脚本合并成一次 evaluateJavascript，把跨进程 IPC 次数减半。 */
     /**
      * JS 错误捕获：页面里未处理的异常、Promise rejection 以及**资源加载失败**转发到
      * console.error，由 onConsoleMessage 收进日志——SillyTavern 前端报错时不用连电脑看控制台。
@@ -99,7 +96,10 @@ public class MainActivity extends Activity {
      */
     private static final String JS_ERROR_HOOK = "(function(){try{if(window.__tkErrHooked)return;window.__tkErrHooked=1;var n=0,t=0;function r(m){var now=Date.now();if(now-t>1000){n=0;t=now;}if(++n>5)return;console.error('[tk-js] '+m);}function dg(el){try{var s=el.tagName||'?';if(el.id)s+='#'+el.id;var c=el.className;if(typeof c==='string'&&c.trim())s+='.'+c.trim().split(' ').slice(0,3).join('.');var p=el.parentElement;if(!p)return s+'{detached}';var ps=p.tagName;if(p.id)ps+='#'+p.id;var pc=p.className;if(typeof pc==='string'&&pc.trim())ps+='.'+pc.trim().split(' ').slice(0,2).join('.');return s+' in '+ps}catch(e){return '?'}}window.addEventListener('error',function(e){var x=e.target;if(x&&(x.src||x.href)){try{if(x.tagName==='IMG'){if(x.naturalWidth===1){return;}if(x.hasAttribute&&x.hasAttribute('src')){var _s=x.getAttribute('src');if(_s!==null&&String(_s).trim()===''){return;}}}}catch(_e0){}var u=String(x.src||x.href);if(u.length>110)u=u.slice(0,107)+'...';var h=String(x.outerHTML||'');if(h.length>130)h=h.slice(0,130)+'...';r('resource failed: '+(x.tagName||'?')+' '+u+' | el='+dg(x)+' | connected='+(x.isConnected===false?'no':'yes')+' | html='+h);return;}r((e.message||'error')+' @ '+(e.filename||'?')+':'+(e.lineno||0));},true);window.addEventListener('unhandledrejection',function(e){var y=e.reason;r('unhandled rejection: '+(y&&y.message?y.message:String(y)));});}catch(e){}})();";
 
-    private static final String INJECT_JS = HEARTBEAT_JS + BLOB_DOWNLOAD_JS + JS_ERROR_HOOK;
+    /** 心跳 + 下载接管 + JS 错误捕获，一次性拼成注入串；下载钩子来自 assets/download-hook.js。 */
+    private String injectJs() {
+        return HEARTBEAT_JS + this.downloadScript + JS_ERROR_HOOK;
+    }
 
     private static final long HEARTBEAT_INTERVAL_MS = 30000L;
     private static final long NET_WAKELOCK_MS = 60000L;
@@ -237,6 +237,13 @@ public class MainActivity extends Activity {
     private final BridgeSession bridgeSession = new BridgeSession();
     private ReplyNotifier replyNotifier;
     private String replyScript = EMPTY;
+    /**
+     * 页面内下载接管脚本（assets/download-hook.js）。
+     *
+     * <p>放在 assets 而不是 Java 常量里：它要遍历同源子框架、还要能被 node 单独跑测试，
+     * 塞进一行字符串既没法读也没法验证。</p>
+     */
+    private String downloadScript = EMPTY;
     private PowerManager.WakeLock netWakeLock;
     private ValueCallback<Uri[]> filePathCallback;
     private Handler handler;
@@ -366,6 +373,17 @@ public class MainActivity extends Activity {
             this.replyScript = new String(out.toByteArray(), StandardCharsets.UTF_8);
         } catch (IOException e) {
             PerfLog.w(TAG, "reply notification hook unavailable");
+        }
+        try (InputStream in = getAssets().open("download-hook.js")) {
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] buffer = new byte[8192];
+            int n;
+            while ((n = in.read(buffer)) != -1) {
+                out.write(buffer, 0, n);
+            }
+            this.downloadScript = new String(out.toByteArray(), StandardCharsets.UTF_8);
+        } catch (IOException e) {
+            PerfLog.w(TAG, "download hook unavailable");
         }
         try {
             // 进程 fork 时刻：与 onPageFinished 相减得到真实冷启动耗时
@@ -1049,7 +1067,7 @@ public class MainActivity extends Activity {
                     .append("var bridge={noteNetActivity:function(){raw.noteNetActivity(token);},")
                     .append("saveBlob:function(n,m,b){raw.saveBlob(token,n,m,b);},")
                     .append("replyReady:function(e){raw.replyReady(token,e);}};")
-                    .append(INJECT_JS);
+                    .append(injectJs());
             if (this.prefs.getBoolean(PREF_REPLY_NOTIFICATIONS, false)) {
                 js.append(this.replyScript);
             }
@@ -3906,9 +3924,71 @@ public class MainActivity extends Activity {
         return TextKit.sanitizeFileName(name);
     }
 
+    /**
+     * blob: 下载的兜底：让页面自己把字节读出来，走 saveBlob 落盘。
+     *
+     * <p>正常路径下点击在页面里就被 hook 接住了，走不到这里。只有子框架还没装上钩子、
+     * 或者锚点是用别的方式触发的时候，DownloadListener 才会拿着一个 blob: 地址进来——
+     * 原生这边没有对应协议，直接请求只会得到「unknown protocol: blob」。</p>
+     */
+    private void requestBlobDownload(final String url, final String contentDisposition,
+                                     final String mimeType) {
+        final String name = TextKit.sanitizeFileName(
+                TextKit.guessFileName(url, contentDisposition, mimeType));
+        PerfLog.i(TAG, "blob download via page: " + name);
+        final String js = "(function(){try{var r=window.__tkResolveDownload;"
+                + "if(typeof r!=='function'){console.error('[tk-dl] blob hook missing');return;}"
+                + "if(!r(" + jsStringLiteral(url) + "," + jsStringLiteral(name) + ")){"
+                + "console.error('[tk-dl] blob download rejected: '+" + jsStringLiteral(url) + ");}"
+                + "}catch(e){console.error('[tk-dl] blob download failed: '+(e&&e.message));}})();";
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                if (webView == null) {
+                    return;
+                }
+                try {
+                    webView.evaluateJavascript(js, null);
+                } catch (Exception e) {
+                    PerfLog.w(TAG, "blob download evaluate failed: " + e);
+                }
+            }
+        });
+    }
+
+    /** 拼进 JS 的单引号字符串；URL 与文件名都可能带引号，必须转义。 */
+    private static String jsStringLiteral(String text) {
+        if (text == null) {
+            return "''";
+        }
+        StringBuilder out = new StringBuilder(text.length() + 8);
+        out.append('\'');
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (c == '\'' || c == '\\') {
+                out.append('\\').append(c);
+            } else if (c == '\n') {
+                out.append("\\n");
+            } else if (c == '\r') {
+                out.append("\\r");
+            } else if (c == '<' || c == '>') {
+                // 防 </script> 之类的注入面：注入串本来就是 JS，这里只是保守处理
+                out.append("\\u").append(String.format(Locale.ROOT, "%04x", (int) c));
+            } else {
+                out.append(c);
+            }
+        }
+        out.append('\'');
+        return out.toString();
+    }
+
     /** 下载走独立线程，边下边写盘，不再把整个文件读进内存（聊天记录导出可能几十 MB）。 */
     private void downloadToLocal(final String url, final String contentDisposition,
                                  final String mimeType) {
+        if (url != null && url.startsWith("blob:")) {
+            requestBlobDownload(url, contentDisposition, mimeType);
+            return;
+        }
         new Thread(new Runnable() {
             @Override
             public void run() {
