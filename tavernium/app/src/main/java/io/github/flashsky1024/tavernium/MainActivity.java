@@ -1066,6 +1066,7 @@ public class MainActivity extends Activity {
                     .append(UrlKit.originOf(this.serverUrl)).append("')return;")
                     .append("var bridge={noteNetActivity:function(){raw.noteNetActivity(token);},")
                     .append("saveBlob:function(n,m,b){raw.saveBlob(token,n,m,b);},")
+                    .append("notify:function(t){raw.notify(token,t);},")
                     .append("replyReady:function(e){raw.replyReady(token,e);}};")
                     .append(injectJs());
             if (this.prefs.getBoolean(PREF_REPLY_NOTIFICATIONS, false)) {
@@ -4207,9 +4208,33 @@ public class MainActivity extends Activity {
             if (!mainActivity.isTrustedPage(token)) {
                 PerfLog.w("TavernKeep", "saveBlob rejected: untrusted page "
                         + TextKit.shortUrl(mainActivity.lastMainUrl));
+                // 凭证过期是最容易「点了没反应」的一种：页面重注入后旧闭包的 token 已失效，
+                // 这里静默 return 用户只会以为按钮坏了。把原因说出来。
+                mainActivity.runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        Toast.makeText(mainActivity, "导出失败：页面凭证已失效，请刷新后重试",
+                                Toast.LENGTH_LONG).show();
+                    }
+                });
                 return;
             }
             mainActivity.saveBlobToLocal(name, mime, base64);
+        }
+
+        @JavascriptInterface
+        public void notify(String token, String text) {
+            MainActivity mainActivity = this.activity;
+            if (mainActivity == null || !mainActivity.isTrustedPage(token)) {
+                return;
+            }
+            final String message = text == null ? "" : text;
+            mainActivity.runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    Toast.makeText(mainActivity, message, Toast.LENGTH_LONG).show();
+                }
+            });
         }
 
         @JavascriptInterface

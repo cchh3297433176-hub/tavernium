@@ -11,7 +11,18 @@
 // 本文件由 MainActivity.injectScripts 拼进带认证闭包的注入串里，因此可以直接用
 // 闭包内的 bridge.saveBlob，token 不暴露到 window。
 (function () {
-    if (window.__tkBlobHooked) return;
+    if (window.__tkBlobHooked) {
+        // 已经装过：不能直接 return。页面每次重新注入都会带新的凭证，
+        // 旧闭包里的 bridge 拿的是旧 token，原生侧校验不过会静默丢弃——
+        // 表现就是「点了导出，什么也没发生」。这里换成新的 bridge 再走。
+        if (typeof window.__tkRefreshBridge === 'function') {
+            try {
+                window.__tkRefreshBridge(bridge);
+            } catch (e) {
+            }
+        }
+        return;
+    }
     window.__tkBlobHooked = 1;
 
     // 与原生侧 MAX_BLOB_BASE64_CHARS 保持一致：base64 是原文的 4/3
@@ -19,16 +30,43 @@
     // blob: URL -> {blob, win}：win 是创建它的 realm，读文件要用同一个 realm 的 FileReader
     var blobMap = {};
 
+    /** 失败要说出来：静默失败比报错更难查，用户只会看到「点了没反应」。 */
+    function fail(where, detail) {
+        var text = '[下载] ' + where + '：' + detail;
+        try {
+            console.error('[tk-dl] ' + where + ': ' + detail);
+        } catch (e) {
+        }
+        try {
+            if (bridge && typeof bridge.notify === 'function') {
+                bridge.notify(text);
+            }
+        } catch (e) {
+        }
+    }
+
     function canSave() {
         return !!(window.TavernKeep && window.TavernKeep.saveBlob);
     }
 
     function save(name, mime, b64) {
-        if (!canSave() || !b64 || b64.length > MAX_B64) return false;
+        if (!b64) {
+            fail('导出', '文件内容为空');
+            return false;
+        }
+        if (b64.length > MAX_B64) {
+            fail('导出', '文件过大（超过 ' + Math.floor(MAX_B64 / 1024 / 1024 * 3 / 4) + 'MB）');
+            return false;
+        }
+        if (!canSave()) {
+            fail('导出', '原生接口不可用');
+            return false;
+        }
         try {
             bridge.saveBlob(name, mime, b64);
             return true;
         } catch (e) {
+            fail('导出', (e && e.message) || String(e));
             return false;
         }
     }
@@ -66,17 +104,22 @@
 
     /** 早于本脚本创建的 blob URL 没进表，只能在该框架里重新取一次。 */
     function fetchInto(win, name, href) {
+        var target = (win && win.fetch) ? win : window;
+        var promise;
         try {
-            var target = (win && win.fetch) ? win : window;
-            target.fetch(href).then(function (response) {
-                return response.blob();
-            }).then(function (blob) {
-                saveBlob(win, name, blob);
-            });
-            return true;
+            promise = target.fetch(href);
         } catch (e) {
+            fail('导出', '取不到 blob 内容');
             return false;
         }
+        promise.then(function (response) {
+            return response.blob();
+        }).then(function (blob) {
+            saveBlob(win, name, blob);
+        }).catch(function (e) {
+            fail('导出', 'blob 读取失败：' + ((e && e.message) || String(e)));
+        });
+        return true;
     }
 
     /** 接住一个带 download 属性的 <a>；接住了返回 true，调用方负责 preventDefault。 */
@@ -235,6 +278,19 @@
     }
 
     install(window);
+
+    /**
+     * 重新注入时换掉旧闭包里的 bridge。
+     *
+     * <p>页面每次导航/重注入都会带新凭证，而钩子的原型补丁和监听器只装一次，
+     * 它们闭包里捕获的还是第一次那份 bridge。不换，原生侧就会因为 token 过期
+     * 静默丢弃——用户看到的是「点了没反应」。</p>
+     */
+    window.__tkRefreshBridge = function (next) {
+        if (next) {
+            bridge = next;
+        }
+    };
 
     /**
      * 原生兜底入口：DownloadListener 收到 blob: 地址时调这里把字节要回去。
