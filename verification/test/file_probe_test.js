@@ -425,8 +425,53 @@ function install(win, options) {
                         w.__notified.some((t) => /不支持这个格式/.test(t)));
                 }
 
-                console.log('PASSED: ' + passed + ' FAILED: ' + failed);
-                if (failed > 0) process.exit(1);
+                // ============ 19. 不能去拉 /api/characters/all ============
+                // 那个接口 1.3–6 秒（200 张 PNG、285MB 逐个读元数据），
+                // 配 15 秒 TTL 会把酒馆拖到悬浮球不动。这里守着不许回归。
+                {
+                    const w = makeWindow();
+                    w.__addCard('卢西安');
+                    const input = w.__addInput('character_import_file');
+                    const sb = install(w);
+                    input.files = [{name: '新卡.png', size: 2048, type: 'image/png'}];
+                    input.fireChange();
+                    w.__flushLong();
+                    const asked = (w.__fetched || []).filter((u) => u.indexOf('characters/all') >= 0);
+                    check('不主动拉全量角色名单', asked.length === 0);
+                    check('也不请求 csrf-token', !(w.__fetched || []).some((u) => u.indexOf('csrf-token') >= 0));
+                }
+
+                // ============ 20. 事后重名判断：返回名被加了后缀 ============
+                // 酒馆遇到重名会在服务端改名（卢西安 → 卢西安1）。零请求，
+                // 光比对返回文件名就知道重名了。
+                {
+                    const w = makeWindow();
+                    // 让 import 响应返回加了后缀的名字，然后再装探针（包装会套在它外面）
+                    w.fetch = function () {
+                        return Promise.resolve({
+                            ok: true,
+                            clone: () => ({
+                                json: () => Promise.resolve({file_name: '卢西安1'})
+                            })
+                        });
+                    };
+                    const input = w.__addInput('character_import_file');
+                    const sb = install(w);
+                    input.files = [{name: '卢西安.png', size: 4096, type: 'image/png'}];
+                    input.fireChange();
+                    sb.window.fetch('/api/characters/import', {method: 'POST'});
+                    setImmediate(() => {
+                        check('返回名带后缀时提示重名',
+                            w.__notified.some((t) => /已存在同名角色/.test(t)));
+                        check('提示里说清了新名字',
+                            w.__notified.some((t) => /卢西安1/.test(t)));
+                        check('提示里说明原来那张没动',
+                            w.__notified.some((t) => /没动|没改/.test(t)));
+
+                        console.log('PASSED: ' + passed + ' FAILED: ' + failed);
+                        if (failed > 0) process.exit(1);
+                    });
+                }
             });
         }
     });

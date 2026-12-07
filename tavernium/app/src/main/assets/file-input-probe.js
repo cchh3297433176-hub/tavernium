@@ -37,17 +37,19 @@
     /**
      * 全量角色名缓存。
      *
-     * <p>照着列表 DOM 判断同名不可靠：角色多的时候分页（实测 198 个、每页 50），
-     * 只有当前页渲染进 DOM，目标角色不在这一页就漏判。用户第二次导入同名卡
-     * 没收到询问就是这么回事。</p>
+     * <p><b>故意留空、不要启用。</b>曾经用 {@code POST /api/characters/all} 预加载
+     * 全量名单来解决分页漏判，实测这个接口要 1.3–6 秒（服务端要 readdirSync 再对
+     * 200 张 PNG、285MB 逐个读元数据），配合 15 秒 TTL + 导入后强刷，直接把酒馆拖卡：
+     * 悬浮球 gif 停住、切界面卡死都是它造成的。</p>
      *
-     * <p>所以异步拉一次 {@code POST /api/characters/all} 缓存全量名单。
-     * change 事件里直接读缓存，同步判断，不阻塞导入。</p>
+     * <p>现在只靠列表 DOM 判断（当前页，零开销）。重名的完整判定放到导入之后——
+     * 服务端返回的 {@code file_name} 和请求的文件名不一致就说明被加了后缀，
+     * 那时再提示，成本为零。</p>
      */
-    var knownNames = null;      // { 角色名: 1 }
+    var knownNames = null;
     var namesLoading = false;
     var namesLoadedAt = 0;
-    var NAMES_TTL_MS = 15000;   // 导入后刷新，平时 15 秒内不重复拉
+    var NAMES_TTL_MS = 15000;
 
     function notify(text) {
         try {
@@ -221,14 +223,14 @@
     }
 
     /**
-     * 异步拉全量角色名，缓存在 knownNames 里。
+     * 异步拉全量角色名。
      *
-     * <p>走 {@code GET /csrf-token} 拿 token，再 {@code POST /api/characters/all}。
-     * 这是唯一能绕过列表分页拿到全部角色名的办法——DOM 只有当前页。</p>
-     *
-     * <p>失败就静默放弃，回落到 DOM 判断。不弹提示、不打断用户。</p>
+     * <p><b>不要调用。</b>{@code POST /api/characters/all} 实测 1.3–6 秒
+     * （200 张 PNG、285MB 逐个读元数据），调用一次整站就卡一下。
+     * 留着只为说明「为什么不用这条路」，见 knownNames 的注释。</p>
      */
     function loadAllNames(force) {
+        return;
         try {
             if (namesLoading) return;
             if (!force && knownNames && (Date.now() - namesLoadedAt) < NAMES_TTL_MS) return;
@@ -281,33 +283,26 @@
      * <p>酒馆本身遇到重名不会询问，只在服务端自动加后缀（卢西安 → 卢西安1），
      * 静默多出一张卡。这里补上询问。</p>
      *
-     * <p>判断顺序：优先全量缓存（准），缓存没有时回落到列表 DOM（只覆盖当前页）。</p>
+     * <p>只看列表 DOM（零开销）。分页时只有当前页，可能漏判——漏了就交给导入后的
+     * {@link reportDuplicateByResult} 兜底，那次是零成本且 100% 准的。
+     * 不要为了覆盖分页去拉全量名单，那个接口 1–6 秒，会把整个酒馆拖卡。</p>
      */
     function nameExistsInImportedFiles(input) {
         try {
             var files = input.files || [];
             if (files.length === 0) return true;
             var existing = existingCharacterNames();
-            var cached = knownNames;
-            if (existing.length === 0 && !cached) {
-                // 一个来源都没有：先拉一次，但这次不拦（下次才有数据）
-                loadAllNames(true);
-                return true;
-            }
+            if (existing.length === 0) return true;
             var hits = [];
             for (var i = 0; i < files.length && i < 8; i++) {
                 var name = String(files[i].name || '')
                     .replace(/\.(png|json|yaml|yml|charx|byaf)$/i, '');
                 if (!name) continue;
                 var dup = false;
-                if (cached && cached[name]) {
-                    dup = true;
-                } else {
-                    for (var j = 0; j < existing.length; j++) {
-                        if (existing[j] === name) {
-                            dup = true;
-                            break;
-                        }
+                for (var j = 0; j < existing.length; j++) {
+                    if (existing[j] === name) {
+                        dup = true;
+                        break;
                     }
                 }
                 if (dup) hits.push(name);
@@ -387,6 +382,41 @@
     }
 
     /**
+     * 导入完成后按返回的文件名判断有没有重名。
+     *
+     * <p>酒馆遇到同名会在服务端加后缀（{@code 卢西安} → {@code 卢西安1}）。
+     * 如果返回的 {@code file_name} 和我们提交的名字不一样，就说明原来那张还在、
+     * 这次是多出来的一张。这样判断零额外请求，比预加载全量名单便宜得多。</p>
+     */
+    function reportDuplicateByResult(fileName) {
+        try {
+            var submitted = lastSubmittedName();
+            if (!submitted) return;
+            var got = String(fileName || '').replace(/\.png$/i, '').trim();
+            if (!got || got === submitted) return;
+            // 返回名和提交名不同：只可能是被加了后缀（重名）
+            var text = '已存在同名角色「' + submitted + '」，这次导入成了「' + got
+                + '」，原来那张没动';
+            notify(text);
+            console.log('[tk-file] ' + text);
+        } catch (e) {
+        }
+    }
+
+    /** 最近一次选中的文件名（去掉扩展名），供重名比对。 */
+    function lastSubmittedName() {
+        try {
+            var pick = lastPick;
+            if (!pick || !pick.files || pick.files.length === 0) return '';
+            return String(pick.files[0].name || '')
+                .replace(/\.(png|json|yaml|yml|charx|byaf)$/i, '')
+                .trim();
+        } catch (e) {
+            return '';
+        }
+    }
+
+    /**
      * 给 /api/characters/import 的响应补一条明确提示。
      *
      * <p>酒馆导入成功后走的是 {@code select_rm_info('char_import_no_toast', ...)}
@@ -416,8 +446,9 @@
                                 : '角色卡导入成功：' + name;
                             notify(text);
                             console.log('[tk-file] ' + text);
-                            // 列表变了，下次同名判断要用新名单
-                            loadAllNames(true);
+                            // 不再刷全量名单（那接口 1–6 秒，会把酒馆拖卡）。
+                            // 改成比对返回的文件名：名字被加了后缀就说明重名。
+                            reportDuplicateByResult(name);
                         } catch (e) {
                         }
                     }).catch(function () {
@@ -471,16 +502,8 @@
     } catch (e) {
     }
 
-    // 页面刚开就在初始化，先等它安顿下来再拉全量名单。
-    // 拉到之后，change 里的同名判断就是准的，不受列表分页影响。
-    try {
-        if (typeof setTimeout === 'function') {
-            setTimeout(function () {
-                loadAllNames(true);
-            }, 4000);
-        }
-    } catch (e) {
-    }
+    // 不预加载全量名单：那个接口 1–6 秒，开页就拉会把酒馆拖卡。
+    // 重名判断改成「事前看 DOM（零成本）+ 事后比对返回文件名（零成本）」。
 
     // 自检弹窗里能看到名单加载状态，排查时不用猜
     window.__tkNamesInfo = function () {
