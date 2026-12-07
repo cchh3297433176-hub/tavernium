@@ -56,6 +56,34 @@ $node = "C:\Users\Administrator\.dsh\dsh-runtimes\dsh-primary-runtime\dependenci
 
 ## 问题一：导出正则没反应
 
+> **状态：根因已找到，whale.19 修复，等待真机复测。**
+>
+> 真机自检（whale.17）结果：`pageOrigin` 与服务器 origin 一致，
+> `blobHook` / `fileProbe` / `rafHook` / `errHook` / `hb` 全为 true，
+> `anchorPatched` / `docClickHooked` / `hasBridge` 全为 true。
+> **所以「注入没跑」这个假设是错的，钩子确实装上了。**
+>
+> 真正的原因在酒馆的 `download()` 写法本身（`public/scripts/utils.js:405`）：
+>
+> ```js
+> a.href = URL.createObjectURL(file);
+> a.download = fileName;
+> a.click();
+> URL.revokeObjectURL(a.href);   // ← 同一帧、同步、紧跟着就释放
+> ```
+>
+> 我们的钩子在 `click` 里用 `FileReader` **异步**读 blob。等 `onload` 触发时，
+> `revokeObjectURL` 早就执行完了，blob 已被释放，读出来是空。
+> 退回 `fetch(blobUrl)` 更是一定失败（URL 已失效）。失败又被 `catch` 吞掉，
+> 于是表现为「点了完全没反应」。
+>
+> 修法：在 `URL.createObjectURL` **被调用的那一刻**就同步把字节读出来
+> （XHR + `async=false`，同一帧内唯一可行的办法），挂到 blob 对象的 `__tkB64` 上。
+> 点击时直接用预读结果，不依赖 blob 是否还活着。>4MB 跳过预读走异步路径。
+> 同时补了 `reader.onerror` 和完整的 anchor.click 追踪日志，不再有静默分支。
+>
+> 回归测试：`download_hook_test.js` 新增「click 后同帧 revoke 仍能导出」（19 条全过）。
+
 用户操作：酒馆里点「正则」→ 点某个脚本的导出 → 期望弹出保存，实际**什么都没发生**，
 下载目录也没有文件，不报错。
 
@@ -115,6 +143,29 @@ $node = "C:\Users\Administrator\.dsh\dsh-runtimes\dsh-primary-runtime\dependenci
 ---
 
 ## 问题二：导入 PNG 角色卡没反应
+
+> **状态：已加完整诊断与反馈，等待真机复测。**
+>
+> 自检证实注入在跑、`fileProbe: true`。所以问题在文件选择之后。
+>
+> 已确认的两个事实：
+> 1. 酒馆导入成功后调的是 `select_rm_info('char_import_no_toast', ...)`
+>    （`public/script.js:10519`）——**名字就写着 no_toast，它自己根本不弹提示**。
+>    只刷新列表 + 高亮闪一下。用户很容易以为没成功。这是「没有导入成功提示」的原因。
+> 2. `importCharacter`（`script.js:10530`）第一行靠 `file.name.match(/\.(\w+)$/)`
+>    判断类型，拿不到扩展名就静默 `return`；`change` 处理里 `files.length` 为 0
+>    也静默 `return`。两处都不弹任何东西。
+>
+> 已补（whale.19）：
+> - 探针记录 change 时页面实际拿到的 `name` / `size` / `type` / `ext`，
+>   存进 `window.__tkLastPick()`，并显示在「钩子自检」弹窗里。
+>   `ext=(无扩展名)` 就是静默失败的铁证。
+> - 包装 `fetch` 读 `/api/characters/import` 的响应（只 clone，不改原 Response）：
+>   成功弹「角色卡导入成功：xxx」，同名覆盖弹「角色卡已覆盖：xxx」。
+> - change 时逐字段打日志 `[tk-file] change id=... count=... | name=... size=... ext=...`。
+>
+> **复测时请先打开「钩子自检」把 lastPick 那一段发出来**——那里直接写着
+> 页面到底拿到了什么，不用再猜。
 
 用户操作：角色列表点「导入」→ 系统文件选择器选一张 PNG 角色卡 → 期望出现导入的角色，
 实际**完全没反应**，没有提示、角色列表没变化。
@@ -194,40 +245,60 @@ assets/reply-notifications.js 3727
 
 ## 我的可能误区（请重点看）
 
-1. **我改了 4 次都没解决，说明我的根因判断可能一直是错的。**
-   我一直假设「钩子写错了」，但更可能是「钩子根本没执行」。这两种情况的修法完全不同：
-   前者改逻辑，后者要查注入条件。我倾向于后者但现在没有证据。
+1. **我错误地假设了「钩子没执行」整整一轮。**
+   whale.16 之后我看到「加了探针却没有提示」，就判定注入串没跑，
+   花了一轮去做自检。真机自检（whale.17）证明所有钩子都装上了、origin 也一致。
+   **教训：加日志能证伪，比推断靠谱。应该更早做自检。**
 
-2. **我一直没让用户提供日志。** 应用里有完整的日志系统
+2. **我一直没让用户提供日志（第一轮就该要）。** 应用里有完整的日志系统
    （主菜单 → 更新、调试与其他设置 → 调试与诊断 → 导出日志，
    会在 `下载/SillyTavern/` 生成 `tavernium-logs-*.zip`）。
    我应该第一轮就要求用户导出这个日志，而不是连续几轮靠猜测改代码。
-   这是我最大的失误。
 
 3. **我没有真机调试能力。** 所有验证都是 node 模拟 + 真 Chromium 复现，
-   这两者都模拟不了「实际 WebView 里注入串在什么 origin 下执行」。
-   我加的 `showHookSelfCheck()`（调试菜单 → 钩子自检）就是为此补的，
-   **whale.17 已发布，这个功能现在就能用**。
+   这两者都模拟不了真实 WebView 的时序。这次的 revoke 竞态恰好是
+   **node 测试测不出来**的——测试沙箱里的 FileReader 是同步回调，
+   天然绕过了异步竞态。已经在 `download_hook_test.js` 里补了针对性回归。
 
 4. **我不确定 `setAllowContentAccess(true)` 是不是真修对了。**
-   如果注入本来就没跑，那这个改动和导入失败无关，改它等于白改。
+   自检只证明钩子装上了，没证明文件字节读得到。
+   等真机复测「钩子自检」里的 `lastPick` 才能确认。
+
+5. **我最初把两个 bug 当成两个独立问题。** 它们其实是两种不同机制：
+   导出是**异步竞态**（revoke 早于读取），导入是**上游主动静默**（no_toast + 两处 return）。
+   现在导出已有明确根因，导入还缺 lastPick 的证据。
+
+---
+
+## 版本记录（每轮做了什么、结果如何）
+
+| 版本 | 改动 | 结果 |
+|---|---|---|
+| whale.11–13 | 下载钩子搬进 assets、递归装进同源子框架 | 未解决 |
+| whale.13 | 只拦默认行为，不 `stopPropagation` | 未解决 |
+| whale.14 | `__tkBlobHooked` 短路时换新凭证；失败一律弹 Toast | 用户反馈仍无反应 |
+| whale.16 | `allowContentAccess(true)`、`createIntent()`、`parseResult`、导入探针 | 仍无反应，但探针在包里 |
+| whale.17 | 加「钩子自检」、补 `READ_MEDIA_IMAGES` 权限 | 自检证明钩子全装上了 |
+| **whale.19** | **同步预读 blob（绕开 revoke 竞态）；导入成功/同名提示；lastPick 记录** | **待真机复测** |
 
 ---
 
 ## 建议下一步（按优先级）
 
-1. **先拿日志，别改代码。**
-   装当前最新版 → 菜单里把「性能监控」和「详细日志」都打开 → 完全退出重开 →
-   复现导入和导出各一次 → 导出日志 → 把 `tavernium-logs-*.zip` 拿出来。
-   日志里搜 `[tk-dl]`、`[tk-file]`、`WebConsole`、`inject` 就能看到钩子有没有执行。
+1. **装 whale.19，先只做一件事：点「钩子自检」，把 lastPick 那一段发出来。**
+   那里直接写着页面拿到的 `name` / `size` / `ext`。
+   - `ext=(无扩展名)` → 就是导入静默失败的直接证据，要去查 content URI 的 DISPLAY_NAME
+   - `size=0` → 字节读不到，是 `allowContentAccess` 或权限问题
+   - 都正常 → 问题在 FormData / 服务端那一侧，要查 `/api/characters/import` 的响应
 
-2. **用「钩子自检」拿到注入真相。**
-   `whale.17` 已发布，功能可用：主菜单 → 更新、调试与其他设置 → 调试与诊断 → 钩子自检。
-   它直接显示页面里注入标志位的实际值：
-   - `pageOrigin` vs 服务器 origin 是否一致（守卫有没有挡住）
-   - `blobHook` / `fileProbe` / `hasBridge` 各自有没有装上
-   这一条能一刀切开「没注入」和「注入了但钩子坏了」。
-   请把弹窗内容整段复制出来。
+2. **测一次正则导出。** 如果 whale.19 修好了，会看到 Toast「已保存到下载/SillyTavern：xxx」。
+   如果还是没反应，从日志里搜 `[tk-dl]`，现在每一步都有记录：
+   `anchor.click handled` / `anchor.click NOT handled` / `saveBlob sent`。
+
+3. **如果导出仍失败**，日志里会直接写着是哪个分支：
+   - 没有 `[tk-dl]` 任何输出 → 钩子没进到 click 覆盖（但自检说装了，矛盾）
+   - `NOT handled` → 看它给的 `scheme` / `inBlobMap` / `hasFetch`
+   - `saveBlob sent` 但没有 Toast → 原生 `saveBlobToLocal` 失败，看 `保存失败：` 的提示
 
 3. **问用户三个问题**（我漏掉的）：
    - PNG 是从哪个 App 选的（文件管理器 / 相册 / 微信 / 云盘）？
@@ -262,7 +333,10 @@ assets/reply-notifications.js 3727
 
 ## 一句话总结
 
-**两个 bug 都表现为「点了完全没反应、没有任何提示」，而我已经加了弹提示的代码、
-也确认代码在包里，用户却还是看不到提示。这强烈指向注入串整体没执行，
-而不是我最开始以为的钩子逻辑写错。最可疑的是注入串最外层的 origin 守卫。
-按优先级，应该先拿日志和钩子自检数据，再动代码。**
+**导出：已找到根因并修复。** 酒馆的 `download()` 在 `a.click()` 之后**同一帧同步**
+调用 `revokeObjectURL`，而我们的钩子用 `FileReader` 异步读 blob，读的时候 blob 已被释放。
+whale.19 改成在 `createObjectURL` 时就同步预读字节。
+
+**导入：机制已查清，缺最后一块证据。** 酒馆成功后调的是 `char_import_no_toast`
+（它自己不弹提示），失败路径有两处静默 `return`。已补成功/同名提示和 `lastPick` 记录。
+复测时请把「钩子自检」里的 `lastPick` 发出来，那里写着页面到底拿到了什么。
