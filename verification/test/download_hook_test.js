@@ -120,9 +120,34 @@ function run(win, bridge) {
         bridge: bridge || {saveBlob: (n, m, b) => win.TavernKeep.saveBlob(n, m, b)},
         URL: win.URL
     };
+    // 预读走同步 XHR；没提供时 hook 会跳过预读（真实浏览器里总是有的）
+    if (win.XMLHttpRequest) sandbox.XMLHttpRequest = win.XMLHttpRequest;
     sandbox.globalThis = sandbox;
     vm.runInNewContext(hookCode, sandbox);
     return sandbox;
+}
+
+/**
+ * 加一个"能同步读 blob"的窗口。
+ *
+ * <p>酒馆的 download() 在 click() 之后同一帧就 revokeObjectURL，所以 hook 必须在
+ * createObjectURL 时就把字节读出来。这条测试专门覆盖那条预读路径——不提供
+ * XMLHttpRequest 的沙箱里它是被跳过的，等于没测。</p>
+ */
+function makeWindowWithSyncXhr(options) {
+    const win = makeWindow(options);
+    win.XMLHttpRequest = function () {
+        this.open = function (method, href, async) {
+            this._href = href;
+            this._async = async;
+        };
+        this.send = function () {
+            // 同步：立刻把 registry 里的 blob 放进 response
+            if (this._async !== false) throw new Error('期望同步读取');
+            this.response = win.URL.registry[this._href] || null;
+        };
+    };
+    return win;
 }
 
 // ---- 1. 顶层 data: 下载被接住，不再交给浏览器 ----
@@ -201,6 +226,44 @@ function run(win, bridge) {
     // 重新注入一次（幂等守卫会直接返回，这里只是确认守卫生效）
     run(win);
     check('重复注入不报错', true);
+}
+
+// ---- 6. 酒馆的真实写法：click 之后同一帧 revokeObjectURL ----
+// public/scripts/utils.js:405 就是这四行。revoke 是同步紧跟着的，
+// 所以点击时才去读 blob 一定读到空——这是「正则导出点了没反应」的根因。
+{
+    const calls = [];
+    const win = makeWindowWithSyncXhr({onSave: (...a) => calls.push(a)});
+    run(win);
+
+    const payload = JSON.stringify({scriptName: '去AI味', findRegex: '/x/'}, null, 4);
+    const a = {
+        download: 'regex-去ai味.json',
+        setAttribute(k, v) { if (k === 'download') this.download = v; }
+    };
+    // 完全照抄酒馆的四行
+    a.href = win.URL.createObjectURL(new win.Blob([payload], {type: 'application/json'}));
+    win.HTMLAnchorElement.prototype.click.call(a);
+    win.URL.revokeObjectURL(a.href);      // ← 关键：紧接着就释放
+
+    check('revoke 之后导出仍然成功（预读路径生效）', calls.length === 1);
+    check('revoke 之后文件名正确', calls[0] && calls[0][0] === 'regex-去ai味.json');
+    const saved = calls[0] ? Buffer.from(calls[0][2], 'base64').toString('utf8') : '';
+    check('revoke 之后内容完整', saved.indexOf('去AI味') > 0);
+}
+
+// ---- 7. 没有预读能力时（无同步 XHR）也不能静默：至少 blob 映射要有 ----
+{
+    const calls = [];
+    const win = makeWindow({onSave: (...a) => calls.push(a)});   // 无 XMLHttpRequest
+    run(win);
+    const a = {download: 'x.json'};
+    a.href = win.URL.createObjectURL(new win.Blob(['plain'], {type: 'application/json'}));
+    win.HTMLAnchorElement.prototype.click.call(a);
+    // 没有预读时走 FileReader 异步路径；沙箱里的 FileReader 是同步回调，所以这里也能成功
+    check('无同步 XHR 时退回 FileReader 仍能导出', calls.length === 1);
+    check('无同步 XHR 时内容正确',
+        calls[0] && Buffer.from(calls[0][2], 'base64').toString('utf8') === 'plain');
 }
 
 console.log('PASSED: ' + passed + ' FAILED: 0');

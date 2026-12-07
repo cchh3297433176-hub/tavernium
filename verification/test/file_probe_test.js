@@ -165,5 +165,74 @@ function install(win) {
     check('重复注入后仍只装一次', input.__tkFileProbe === 1);
 }
 
-console.log('PASSED: ' + passed + ' FAILED: ' + failed);
-if (failed > 0) process.exit(1);
+// ============ 8. 导入结果提示：包装 fetch，读 /api/characters/import 的响应 ============
+{
+    const notified = [];
+    const calls = [];
+    // 造一个最小 fetch 环境
+    const win = {
+        document: {documentElement: {}, querySelectorAll: () => []},
+        console: {log() {}, error() {}},
+        MutationObserver: function () { this.observe = function () {}; },
+        setTimeout(fn) { fn(); return 1; },
+        fetch(input) {
+            const url = String(input);
+            calls.push(url);
+            const body = url.indexOf('import') >= 0
+                ? {file_name: '鲸.png'}
+                : {other: true};
+            const response = {
+                ok: true,
+                clone() {
+                    return {json: () => Promise.resolve(body)};
+                }
+            };
+            return Promise.resolve(response);
+        }
+    };
+    win.window = win;
+    win.top = win;
+    const sandbox = {
+        window: win,
+        document: win.document,
+        console: win.console,
+        MutationObserver: win.MutationObserver,
+        setTimeout: win.setTimeout,
+        bridge: {notify: (t) => notified.push(t)}
+    };
+    sandbox.globalThis = sandbox;
+    vm.runInNewContext(probeCode, sandbox);
+
+    // 普通请求不该触发提示
+    win.fetch('/api/other');
+    // 导入请求要触发
+    win.fetch('/api/characters/import', {method: 'POST'});
+
+    check('fetch 被包装了', win.fetch.__tkImportPatched === 1);
+
+    // reportImport 是 Promise 链（response.clone().json()），要等微任务跑完
+    setImmediate(() => {
+        check('普通请求不弹提示', notified.length === 1);
+        check('导入成功会提示文件名',
+            notified.some((t) => /导入成功|鲸\.png/.test(t)));
+        check('提示里带上了角色名', notified.some((t) => /鲸\.png/.test(t)));
+
+        // ============ 9. 原始记录可被自检读取 ============
+        {
+            const win2 = makeWindow();
+            const input = win2.__addInput('character_import_file');
+            install(win2);
+            check('__tkLastPick 暴露给自检', typeof win2.__tkLastPick === 'function');
+            check('没选过文件时返回 null', win2.__tkLastPick() === null);
+            input.files = [{name: '鲸.png', size: 2048, type: 'image/png'}];
+            input.fireChange();
+            const pick = win2.__tkLastPick();
+            check('选过之后记录了文件名', pick && pick.files[0].name === '鲸.png');
+            check('记录了扩展名', pick && pick.files[0].ext === 'png');
+            check('记录了大小', pick && pick.files[0].size === 2048);
+        }
+
+        console.log('PASSED: ' + passed + ' FAILED: ' + failed);
+        if (failed > 0) process.exit(1);
+    });
+}

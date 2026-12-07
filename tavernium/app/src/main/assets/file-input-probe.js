@@ -17,6 +17,12 @@
 
     var MIN_WAIT_MS = 400;
 
+    /** 最近一次 change 的原始记录，供「钩子自检」展示，不用翻日志。 */
+    var lastPick = null;
+    window.__tkLastPick = function () {
+        return lastPick;
+    };
+
     function notify(text) {
         try {
             if (bridge && typeof bridge.notify === 'function') {
@@ -81,11 +87,44 @@
                 var current = input.files ? input.files.length : 0;
                 var prev = before;
                 before = current;
+                // 立刻记一份原始事实：change 刚触发时的 name/size 才是页面真正拿到的
+                raw(input);
                 // 等页面自己的 change 处理跑完，再看它有没有把提示吞掉
                 setTimeout(function () {
                     check(input, prev);
                 }, MIN_WAIT_MS);
             }, false);
+        } catch (e) {
+        }
+    }
+
+    /**
+     * 把 change 事件里页面实际拿到的文件原样报出来，不判断、不推测。
+     *
+     * <p>酒馆的 importCharacter 靠 {@code file.name.match(/\.(\w+)$/)} 判断类型，
+     * 拿不到扩展名就静默 return（script.js:10530 附近）。所以「name 到底是什么」
+     * 是这条链路上最关键的一个值，必须原样记下来。</p>
+     */
+    function raw(input) {
+        try {
+            var files = input.files || [];
+            if (files.length === 0) {
+                lastPick = {id: input.id, count: 0, files: []};
+                console.warn('[tk-file] change fired with 0 files (id=' + input.id + ')');
+                return;
+            }
+            var parts = [];
+            var records = [];
+            for (var i = 0; i < files.length && i < 8; i++) {
+                var f = files[i];
+                var ext = (String(f.name).match(/\.(\w+)$/) || [])[1] || '(无扩展名)';
+                parts.push('name="' + f.name + '" size=' + f.size
+                    + ' type="' + (f.type || '') + '" ext=' + ext);
+                records.push({name: f.name, size: f.size, type: f.type || '', ext: ext});
+            }
+            lastPick = {id: input.id, count: files.length, files: records};
+            console.log('[tk-file] change id=' + input.id + ' count=' + files.length
+                + ' | ' + parts.join(' | '));
         } catch (e) {
         }
     }
@@ -99,6 +138,68 @@
         } catch (e) {
         }
     }
+
+    /**
+     * 给 /api/characters/import 的响应补一条明确提示。
+     *
+     * <p>酒馆导入成功后走的是 {@code select_rm_info('char_import_no_toast', ...)}
+     * （public/script.js:10519）——名字就写着 no_toast，它自己**不弹任何提示**，
+     * 只刷新列表。用户很容易以为没成功。</p>
+     *
+     * <p>这里只读响应、不改响应：clone 一份自己解析，原 Response 原样返回给页面，
+     * 不干扰酒馆自己的逻辑。失败时酒馆自己会弹 toastr，这里不重复。</p>
+     */
+    function reportImport(url, responsePromise) {
+        try {
+            responsePromise.then(function (response) {
+                try {
+                    if (!response || !response.ok) return;
+                    response.clone().json().then(function (data) {
+                        try {
+                            if (!data || data.error) return;
+                            var name = data.file_name;
+                            if (name === undefined) return;
+                            var replaced = data.replaced || data.is_replaced || data.overwritten;
+                            var text = replaced
+                                ? '角色卡已覆盖：' + name
+                                : '角色卡导入成功：' + name;
+                            notify(text);
+                            console.log('[tk-file] ' + text);
+                        } catch (e) {
+                        }
+                    }).catch(function () {
+                    });
+                } catch (e) {
+                }
+            }).catch(function () {
+            });
+        } catch (e) {
+        }
+    }
+
+    function patchFetch(win) {
+        try {
+            if (!win || !win.fetch || win.fetch.__tkImportPatched) return;
+            var original = win.fetch;
+            var wrapped = function (input) {
+                var url = '';
+                try {
+                    url = String(typeof input === 'string' ? input : (input && input.url) || '');
+                } catch (e) {
+                }
+                var promise = original.apply(this, arguments);
+                if (url.indexOf('/api/characters/import') >= 0) {
+                    reportImport(url, promise);
+                }
+                return promise;
+            };
+            wrapped.__tkImportPatched = 1;
+            win.fetch = wrapped;
+        } catch (e) {
+        }
+    }
+
+    patchFetch(window);
 
     scan();
     try {

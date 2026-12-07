@@ -3549,6 +3549,8 @@ public class MainActivity extends Activity {
                 + "o.docClickHooked=!!(document.__tkDlDoc===1);"
                 + "o.fileInputs=document.querySelectorAll('input[type=file]').length;"
                 + "o.bridgeRefreshed=typeof window.__tkRefreshBridge==='function';"
+                + "o.lastPick=(typeof window.__tkLastPick==='function')"
+                + "?window.__tkLastPick():null;"
                 + "return JSON.stringify(o);}catch(e){return 'ERR:'+(e&&e.message);}})()";
         wv.evaluateJavascript(js, new ValueCallback<String>() {
             @Override
@@ -3567,7 +3569,9 @@ public class MainActivity extends Activity {
                         + "\n\n判读:\n"
                         + "· pageOrigin 与服务器 origin 不一致 → 注入被最外层守卫挡住，全部钩子失效\n"
                         + "· blobHook / fileProbe 任一为 false → 注入跑了但对应脚本没装\n"
-                        + "· hasBridge 为 false → 页面不是同源顶层文档，原生接口没开";
+                        + "· hasBridge 为 false → 页面不是同源顶层文档，原生接口没开\n"
+                        + "· lastPick 是上一次选文件时页面实际拿到的 name/size"
+                        + "（null 表示还没选过；ext 显示「(无扩展名)」就是导入静默失败的直接原因）";
                 PerfLog.i(TAG, "hook self-check: expected=" + expected + " got=" + text);
                 new AlertDialog.Builder(MainActivity.this)
                         .setTitle("钩子自检")

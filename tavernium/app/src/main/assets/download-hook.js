@@ -64,6 +64,9 @@
         }
         try {
             bridge.saveBlob(name, mime, b64);
+            // 原生侧落盘成功与否是异步的，这里只能确认「已交给原生」。
+            // 原生的 Toast（已保存到下载/SillyTavern）是最终确认。
+            console.log('[tk-dl] saveBlob sent: ' + name + ' ' + Math.round(b64.length / 1024) + 'KB');
             return true;
         } catch (e) {
             fail('导出', (e && e.message) || String(e));
@@ -73,7 +76,14 @@
 
     /** 用创建该 blob 的那个 realm 的 FileReader 读，跨 realm 的 Blob 不能混用。 */
     function saveBlob(win, name, blob) {
-        if (!blob) return false;
+        if (!blob) {
+            fail('导出', 'blob 内容为空');
+            return false;
+        }
+        // 已经预读好的（patchBlobUrls 里同步转的）：直接落盘，不受 revoke 影响
+        if (blob.__tkB64) {
+            return save(name, blob.__tkMime || 'application/octet-stream', blob.__tkB64);
+        }
         try {
             var Reader = (win && win.FileReader) || FileReader;
             var reader = new Reader();
@@ -84,7 +94,12 @@
                     save(name, blob.type || 'application/octet-stream',
                         comma >= 0 ? text.slice(comma + 1) : '');
                 } catch (e) {
+                    fail('导出', '读取文件内容失败：' + ((e && e.message) || e));
                 }
+            };
+            reader.onerror = function () {
+                // 最常见的成因：blob 已被页面 revoke，或跨 realm 读不了
+                fail('导出', '文件已被页面释放，读取失败');
             };
             reader.readAsDataURL(blob);
             return true;
@@ -160,7 +175,27 @@
         };
     }
 
-    /** 在某个 realm 里登记 createObjectURL，省掉导出时再回读一次的开销。 */
+    /**
+     * 在某个 realm 里登记 createObjectURL。
+     *
+     * <p>这里必须**同步**把内容读出来，不能等到点击时才读。原因看酒馆的写法
+     * （public/scripts/utils.js:405）：</p>
+     *
+     * <pre>
+     * a.href = URL.createObjectURL(file);
+     * a.download = fileName;
+     * a.click();
+     * URL.revokeObjectURL(a.href);   // ← 紧接着同一帧就 revoke 了
+     * </pre>
+     *
+     * <p>点击里再用 FileReader 异步读，onload 触发时 blob 早已被 revoke，
+     * 读出来是空的；退回 fetch(blobUrl) 更是一定失败。这就是「导出点了没反应」
+     * 的真正原因——钩子接住了，但读不出内容，而且失败被吞掉。</p>
+     *
+     * <p>同步读取用 XHR + <code>responseType='blob'</code> 并设 <code>async=false</code>，
+     * 只有这条路能在同一帧内拿到字节。主线程同步等待对几十 KB 的导出文件可以接受；
+     * 超过 {@link #SYNC_READ_MAX} 的大文件跳过预读，仍走点击时的异步路径。</p>
+     */
     function patchBlobUrls(win) {
         try {
             var urls = win && win.URL;
@@ -173,7 +208,9 @@
                         // 优先用该 realm 的 Blob；测试沙箱里 Blob 只挂在全局上
                         var ctor = (win && win.Blob) || (typeof Blob !== 'undefined' ? Blob : null);
                         if (ctor && object instanceof ctor) {
-                            blobMap[url] = {blob: object, win: win};
+                            var entry = {blob: object, win: win};
+                            blobMap[url] = entry;
+                            preload(win, url, entry);
                         }
                     } catch (e) {
                     }
@@ -184,7 +221,7 @@
             if (typeof revoke === 'function' && !urls.__tkDlRevoke) {
                 urls.__tkDlRevoke = 1;
                 urls.revokeObjectURL = function (url) {
-                    // 只删表项，不动已经交给 FileReader 的 Blob 引用
+                    // 只删表项；预读出来的 base64 挂在 blob 对象上，不受 revoke 影响
                     try {
                         delete blobMap[url];
                     } catch (e) {
@@ -193,6 +230,46 @@
                 };
             }
         } catch (e) {
+        }
+    }
+
+    /** 同步读上限：超过就放弃预读，避免大文件卡住主线程。 */
+    var SYNC_READ_MAX = 4 * 1024 * 1024;
+
+    /**
+     * 把 blob 内容同步转成 base64 挂到 blob 对象上。
+     *
+     * <p>失败不抛异常、不弹提示——预读只是加速，真正落盘仍由点击时的路径决定。
+     * 预读失败时点击那边会走 FileReader，那个路径有提示。</p>
+     */
+    function preload(win, url, entry) {
+        var blob = entry.blob;
+        if (!blob || typeof blob.size !== 'number') return;
+        if (blob.size > SYNC_READ_MAX) return;
+        try {
+            var Xhr = (win && win.XMLHttpRequest) || XMLHttpRequest;
+            var xhr = new Xhr();
+            xhr.open('GET', url, false);   // 同步：必须在这一帧读完
+            xhr.responseType = 'blob';
+            xhr.send(null);
+            var got = xhr.response;
+            if (!got) return;
+            var Reader = (win && win.FileReader) || FileReader;
+            var reader = new Reader();
+            reader.onload = function () {
+                try {
+                    var text = String(reader.result);
+                    var comma = text.indexOf(',');
+                    if (comma >= 0) {
+                        blob.__tkB64 = text.slice(comma + 1);
+                        blob.__tkMime = blob.type || 'application/octet-stream';
+                    }
+                } catch (e) {
+                }
+            };
+            reader.readAsDataURL(got);
+        } catch (e) {
+            // 同步 XHR 在部分环境被禁；预读失败就交给点击时的异步路径
         }
     }
 
@@ -211,11 +288,37 @@
                 proto.__tkDlPatched = 1;
                 var original = proto.click;
                 proto.click = function () {
+                    var traced = false;
                     try {
-                        if (this.download && handle(win, this)) return;
+                        // 只在真的带 download 时才动，其余原样透传
+                        if (this.download) {
+                            traced = true;
+                            var href = String(this.href || '');
+                            var scheme = href.slice(0, href.indexOf(':') + 1);
+                            var handled = handle(win, this);
+                            // 把每一次尝试都记下来：接住了记 OK，没接住记原因。
+                            // 静默失败是这轮排查最大的障碍，这里必须说出来。
+                            if (handled) {
+                                console.log('[tk-dl] anchor.click handled: ' + this.download
+                                    + ' (' + scheme + ')');
+                                return;
+                            }
+                            console.warn('[tk-dl] anchor.click NOT handled: download=' + this.download
+                                + ' scheme=' + scheme
+                                + ' inBlobMap=' + !!(blobMap[href])
+                                + ' hasFetch=' + (typeof win.fetch === 'function'));
+                        }
                     } catch (e) {
+                        console.error('[tk-dl] anchor.click threw: ' + ((e && e.message) || e));
                     }
-                    return original.apply(this, arguments);
+                    try {
+                        return original.apply(this, arguments);
+                    } catch (e2) {
+                        if (traced) {
+                            console.error('[tk-dl] native click threw: ' + ((e2 && e2.message) || e2));
+                        }
+                        throw e2;
+                    }
                 };
             }
         } catch (e) {
