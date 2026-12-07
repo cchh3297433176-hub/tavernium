@@ -493,11 +493,35 @@
     patchFetch(window);
 
     scan();
+
+    /**
+     * DOM 变化时补装探针，但必须节流。
+     *
+     * <p>酒馆聊天时 DOM 每几十毫秒就变一次（流式输出、悬浮球动画、状态刷新），
+     * 而这个页面有 30+ 个 input[type=file]。不节流的话每变一次就全文档
+     * querySelectorAll 扫一遍，跑久了主线程会被慢慢拖死——表现就是「用一会儿就卡」。</p>
+     *
+     * <p>1 秒一次足够：探针只关心「有没有新的 file input 出现」，
+     * 晚一秒装上不影响用户（用户点导入前它会先扫一次）。</p>
+     */
+    var scanTimer = null;
+    function scheduleScan() {
+        if (scanTimer) return;
+        try {
+            scanTimer = setTimeout(function () {
+                scanTimer = null;
+                scan();
+            }, 1000);
+        } catch (e) {
+            scanTimer = null;
+        }
+    }
+
     try {
         if (typeof MutationObserver === 'function' && document.documentElement) {
-            new MutationObserver(function () {
-                scan();
-            }).observe(document.documentElement, {childList: true, subtree: true});
+            new MutationObserver(scheduleScan).observe(document.documentElement, {
+                childList: true, subtree: true
+            });
         }
     } catch (e) {
     }

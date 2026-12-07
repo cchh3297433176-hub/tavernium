@@ -426,7 +426,11 @@
 
     scanFrames();
 
-    // 子框架是打开面板时才创建的：DOM 一变就补装一次，节流到最多每 300ms 一次
+    // 子框架是打开面板时才创建的：DOM 一变就补装一次，但要节流。
+    // 原来 300ms，太密：酒馆聊天时 DOM 每几十毫秒变一次（流式输出、悬浮球动画），
+    // 再加上 file-input-probe 也挂了一个 MutationObserver，两个一起扫会把主线程
+    // 慢慢拖死——「用一会儿就卡、清缓存才恢复」就有这一份。
+    // 1 秒足够：导出是用户主动点的，框架早就建好了；真漏了还有 click 兜底。
     var scanPending = false;
     function scheduleScan() {
         if (scanPending) return;
@@ -435,7 +439,7 @@
             setTimeout(function () {
                 scanPending = false;
                 scanFrames();
-            }, 300);
+            }, 1000);
         } catch (e) {
             scanPending = false;
         }
@@ -452,7 +456,9 @@
     }
     try {
         if (typeof setInterval === 'function') {
-            setInterval(scanFrames, 3000);
+            // 定时兜底：框架漏装时最多漏 10 秒。原来 3 秒一次太频繁，
+            // 每次都遍历全部 iframe 的 contentWindow 和 document。
+            setInterval(scanFrames, 10000);
         }
     } catch (e) {
     }
