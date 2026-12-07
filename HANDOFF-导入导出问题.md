@@ -358,7 +358,28 @@ assets/reply-notifications.js 3727
 | whale.17 | 加「钩子自检」、补 `READ_MEDIA_IMAGES` 权限 | 自检证明钩子全装上了 |
 | whale.19 | 同步预读 blob（绕开 revoke 竞态）；导入成功/同名提示；lastPick 记录 | 日志证明桥 NA，导出报「原生接口不可用」 |
 | whale.21 | `ensureBridge()`：原生桥只装一次、永不移除；桥缺失探测；fail 退回 alert | **导出现在能成功、有弹窗了** |
-| **whale.23** | **导入三态诊断：无扩展名 / 请求没发出 / 成功覆盖** | **待真机复测** |
+| **whale.23** | **导入三态诊断：无扩展名 / 请求没发出 / 成功覆盖** | 真机暴露两处误判 |
+| whale.25 | 同名询问；DOM 版同名检测 | 用户反馈：没报同名 |
+| **whale.27** | **时间戳兜底修误报；全量名单替代 DOM（覆盖分页）；jpg 明确提示** | **待真机复测** |
+
+### whale.23 → whale.27 之间查明的两处误判
+
+真机 21:11 又一次导入，弹了「页面没有发出导入请求」，但角色卡当时已经落盘成功
+（`卢西安1.png` 22.9MB，21:11 生成）。两个 bug：
+
+1. **误报「没发请求」**：酒馆的 `change` 监听注册得比探针早，`import` 请求在
+   `pickWatch` 创建之前就发出去了，`reportImport` 无处标记 `sent`，
+   3 秒后检查看到 `sent=false` 就误报。修法：`patchFetch` 里打
+   `lastImportSentAt` 时间戳，检查时用 `lastImportSentAt >= 选中时刻` 兜底。
+
+2. **同名漏判**：角色列表 198 个、分页 50，只有当前页渲染进 DOM，
+   目标角色不在这一页就检测不到。修法：预加载全量名单
+   （`GET /csrf-token` → `POST /api/characters/all`），缓存 15 秒，
+   导入成功后强刷。
+
+顺带补一条判断：扩展名有但不属于酒馆白名单（如 `jpg`）时明确提示
+「不支持这个格式」。酒馆 input 的 `accept` 只写了 `image/png`，
+从相册选到 jpg 会被 `importCharacter` 静默跳过。
 
 ---
 
