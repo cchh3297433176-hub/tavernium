@@ -177,28 +177,53 @@ $node = "C:\Users\Administrator\.dsh\dsh-runtimes\dsh-primary-runtime\dependenci
 
 ## 问题二：导入 PNG 角色卡没反应
 
-> **状态：已加完整诊断与反馈，等待真机复测。**
+> **状态：服务端日志已给出关键事实，whale.23 加诊断等待复测。**
 >
-> 自检证实注入在跑、`fileProbe: true`。所以问题在文件选择之后。
+> ### 服务端日志（`/var/log/nginx/st.timing.log`，腾讯云）
 >
-> 已确认的两个事实：
-> 1. 酒馆导入成功后调的是 `select_rm_info('char_import_no_toast', ...)`
->    （`public/script.js:10519`）——**名字就写着 no_toast，它自己根本不弹提示**。
->    只刷新列表 + 高亮闪一下。用户很容易以为没成功。这是「没有导入成功提示」的原因。
-> 2. `importCharacter`（`script.js:10530`）第一行靠 `file.name.match(/\.(\w+)$/)`
->    判断类型，拿不到扩展名就静默 `return`；`change` 处理里 `files.length` 为 0
->    也静默 `return`。两处都不弹任何东西。
+> ```
+> 15:39:33 whale.16 POST /api/characters/import  200  rt=195.361   ← 成功，角色卡落盘
+> 15:41:21 whale.16 POST /api/characters/import  408  rt=332.521   ← 超时
+> 15:41:21 whale.16 POST /api/characters/import  408  rt=313.843   ← 超时
+> 19:5x    whale.21 (服务器上一条 import 请求都没有)               ← 请求没发出
+> ```
 >
-> 已补（whale.19）：
-> - 探针记录 change 时页面实际拿到的 `name` / `size` / `type` / `ext`，
->   存进 `window.__tkLastPick()`，并显示在「钩子自检」弹窗里。
->   `ext=(无扩展名)` 就是静默失败的铁证。
-> - 包装 `fetch` 读 `/api/characters/import` 的响应（只 clone，不改原 Response）：
->   成功弹「角色卡导入成功：xxx」，同名覆盖弹「角色卡已覆盖：xxx」。
-> - change 时逐字段打日志 `[tk-file] change id=... count=... | name=... size=... ext=...`。
+> **结论：导入不是全线失败。** 15:39 那次真的成功了（耗时 195 秒，
+> 角色卡 `画溯生1.png` 落盘）。之后两次 408 是超时。
+> 而用户 19 点那次复测，请求连服务器都没到——卡在页面里。
 >
-> **复测时请先打开「钩子自检」把 lastPick 那一段发出来**——那里直接写着
-> 页面到底拿到了什么，不用再猜。
+> ### 两条可能的卡点（都能造成「什么都没发生」）
+>
+> 1. **`file.name` 没有扩展名** → 酒馆 `importCharacter` 第一行
+>    `if (!ext || ![…].includes(ext[1])) return;` 静默返回，请求根本不发
+> 2. **`change` 时 `files.length` 为 0** → 同样静默返回
+>
+> 两者都不弹任何提示。这也是为什么用户只看到「没反应」。
+>
+> ### 已知的两个酒馆行为
+>
+> - 导入成功后调 `select_rm_info('char_import_no_toast', ...)`
+>   （`public/script.js:10519`）——**名字就写着 no_toast，它自己不弹提示**
+> - 服务端 `/api/characters/import` 处理很慢，实测 195 秒；超过 nginx/代理上限就 408
+>
+> ### whale.23 补的诊断
+>
+> 探针现在能把三种情况区分开，各弹不同提示：
+>
+> | 现象 | 提示 |
+> |---|---|
+> | 文件读不到内容（size=0） | 「文件读不到内容，换从「文件」应用选」 |
+> | 文件正常但 `file.name` 没扩展名 | 「文件没有扩展名（xxx），酒馆靠扩展名判断类型，没有就直接跳过」 |
+> | 文件正常但 3 秒内没发 `/api/characters/import` | 「页面没有发出导入请求」 |
+> | 请求发出且响应 ok | 「角色卡导入成功：xxx」/「角色卡已覆盖：xxx」 |
+>
+> `reportImport` 收到请求就把 `pickWatch.sent` 置位，不会误报第 3 条。
+>
+> ### 还没查明的一点
+>
+> **195 秒那次为什么这么慢**，以及 408 超时是谁的上限（nginx `proxy_read_timeout`？
+> 还是酒馆自己的请求超时？）。如果是网关超时，那正确修法可能是放宽
+> `/api/characters/import` 的超时，而不是改客户端。
 
 用户操作：角色列表点「导入」→ 系统文件选择器选一张 PNG 角色卡 → 期望出现导入的角色，
 实际**完全没反应**，没有提示、角色列表没变化。
@@ -313,26 +338,31 @@ assets/reply-notifications.js 3727
 | whale.16 | `allowContentAccess(true)`、`createIntent()`、`parseResult`、导入探针 | 仍无反应，但探针在包里 |
 | whale.17 | 加「钩子自检」、补 `READ_MEDIA_IMAGES` 权限 | 自检证明钩子全装上了 |
 | whale.19 | 同步预读 blob（绕开 revoke 竞态）；导入成功/同名提示；lastPick 记录 | 日志证明桥 NA，导出报「原生接口不可用」 |
-| **whale.21** | **`ensureBridge()`：原生桥只装一次、永不移除；桥缺失探测；fail 退回 alert** | **待真机复测** |
+| whale.21 | `ensureBridge()`：原生桥只装一次、永不移除；桥缺失探测；fail 退回 alert | **导出现在能成功、有弹窗了** |
+| **whale.23** | **导入三态诊断：无扩展名 / 请求没发出 / 成功覆盖** | **待真机复测** |
 
 ---
 
 ## 建议下一步（按优先级）
 
-1. **装 whale.19，先只做一件事：点「钩子自检」，把 lastPick 那一段发出来。**
-   那里直接写着页面拿到的 `name` / `size` / `ext`。
-   - `ext=(无扩展名)` → 就是导入静默失败的直接证据，要去查 content URI 的 DISPLAY_NAME
-   - `size=0` → 字节读不到，是 `allowContentAccess` 或权限问题
-   - 都正常 → 问题在 FormData / 服务端那一侧，要查 `/api/characters/import` 的响应
+1. **装 whale.23，复测导入，记下弹的是哪条提示。** 四条提示已经把可能性分干净了：
+   - 「文件读不到内容」→ `allowContentAccess` / provider 权限问题
+   - 「文件没有扩展名」→ `DISPLAY_NAME` 质量，换来源重试即可确认
+   - 「页面没有发出导入请求」→ 酒馆前端静默 return，要查 `lastPick` 里的 ext
+   - 「角色卡导入成功：xxx」→ 客户端这边没问题了，剩下的是「列表为什么不显示」
 
-2. **测一次正则导出。** 如果 whale.19 修好了，会看到 Toast「已保存到下载/SillyTavern：xxx」。
+2. **如果是 408 超时**，看 nginx：
+   ```bash
+   grep -n "proxy_read_timeout\|proxy_send_timeout" /etc/nginx/sites-enabled/st.conf
+   ```
+   以及酒馆侧 `config.yaml` 的请求超时。195 秒一次的导入太慢，值得单独查。
+
+3. **如果提示说「导入成功」但列表看不到**，那是 `select_rm_info` 的列表刷新问题，
+   和桥/文件无关，要在页面侧看 `getEntitiesList()` 的过滤条件。
+
+4. **测一次正则导出。** 如果 whale.21 修好了，会看到 Toast「已保存到下载/SillyTavern：xxx」。
    如果还是没反应，从日志里搜 `[tk-dl]`，现在每一步都有记录：
    `anchor.click handled` / `anchor.click NOT handled` / `saveBlob sent`。
-
-3. **如果导出仍失败**，日志里会直接写着是哪个分支：
-   - 没有 `[tk-dl]` 任何输出 → 钩子没进到 click 覆盖（但自检说装了，矛盾）
-   - `NOT handled` → 看它给的 `scheme` / `inBlobMap` / `hasFetch`
-   - `saveBlob sent` 但没有 Toast → 原生 `saveBlobToLocal` 失败，看 `保存失败：` 的提示
 
 3. **问用户三个问题**（我漏掉的）：
    - PNG 是从哪个 App 选的（文件管理器 / 相册 / 微信 / 云盘）？
@@ -367,14 +397,15 @@ assets/reply-notifications.js 3727
 
 ## 一句话总结
 
-**导出：根因已锁定并修复（whale.21）。** 不是钩子写错、也不是 revoke 竞态那一层——
-真机日志证明 `window.TavernKeep` 根本不存在（连报 `原生接口不可用`，连 Toast 都弹不出）。
-原因是 `createWebView` 和 `onPageStarted` 对同名接口重复 add/remove，
-Android 上会让渲染进程里的接口对象失效。现改为只装一次、永不移除。
+**导出：已修好，真机验证通过（whale.21）。** 根因是原生桥对象不存在——
+`createWebView` 和 `onPageStarted` 对同名接口重复 add/remove，Android 上会让
+渲染进程里的接口失效。改成只装一次、永不移除后导出正常并弹提示。
 
 **对照实验是最有价值的一条：** 用户发现「导出日志」能成功写进下载目录，
 而正则导出不行。前者是原生 Java 直写、不经过 JS 桥，后者要经过。
 这一条把范围从「整个应用/存储/权限」压缩到「JS → 原生这一跳」。
 
-**导入：机制已查清，等 whale.21 复测。** 酒馆成功后调 `char_import_no_toast`
-（自己不弹提示），失败有两处静默 `return`。已补成功/同名提示和 `lastPick` 记录。
+**导入：方向已确定，证据来自服务端日志。** `POST /api/characters/import`
+有一次 **200 成功**（耗时 195 秒），两次 **408 超时**，而 whale.21 那次
+**请求根本没发出**。说明两条路都有可能卡：文件没交到页面（请求不发），
+或者发出去但被网关超时。whale.23 的提示能把这两种分开。
