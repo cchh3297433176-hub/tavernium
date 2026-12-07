@@ -275,6 +275,13 @@ public class MainActivity extends Activity {
     private String downloadScript = EMPTY;
     /** 文件选择探针（assets/file-input-probe.js）：把导入的静默失败变成可见提示。 */
     private String fileProbeScript = EMPTY;
+    /**
+     * 原生桥已经装过的那个 WebView 实例。
+     *
+     * <p>用来保证 {@code addJavascriptInterface} 对同一个 WebView 只调用一次——
+     * 重复添加或"移除后重加"都会让 JS 侧的接口对象失效，见 {@link #ensureBridge}。</p>
+     */
+    private WebView bridgeWebView = null;
     private PowerManager.WakeLock netWakeLock;
     private ValueCallback<Uri[]> filePathCallback;
     private Handler handler;
@@ -712,7 +719,10 @@ public class MainActivity extends Activity {
 
         CookieManager.getInstance().setAcceptCookie(true);
         CookieManager.getInstance().setAcceptThirdPartyCookies(this.webView, true);
-        this.webView.addJavascriptInterface(new WebAppInterface(this), "TavernKeep");
+        // 原生桥只在这里装一次。之前 onPageStarted 还会按来源再 add/remove 一遍，
+        // 同名接口重复添加会让渲染进程里的对象失效（window.TavernKeep 直接没有），
+        // 真机导出就是这么连报「原生接口不可用」的。见 ensureBridge 的说明。
+        this.ensureBridge(this.webView);
         this.webView.setWebViewClient(new TavernWebViewClient());
         this.webView.setWebChromeClient(new WebChromeClient() {
             @Override
@@ -1114,6 +1124,13 @@ public class MainActivity extends Activity {
             StringBuilder js = new StringBuilder("(function(raw,token){")
                     .append("if(window.top!==window||location.origin!=='")
                     .append(UrlKit.originOf(this.serverUrl)).append("')return;")
+                    // 桥缺失是「导出/导入点了没反应」的头号原因，而且此前完全静默：
+                    // 接口对象没了，连 notify 都调不通，用户一个提示都看不到。
+                    // 这里在注入时先探一次，缺了就明确写进日志。
+                    .append("if(!raw||typeof raw.saveBlob!=='function'){")
+                    .append("console.error('[tk-dl] BRIDGE MISSING: window.TavernKeep='")
+                    .append("+typeof window.TavernKeep+' saveBlob='+")
+                    .append("(window.TavernKeep?typeof window.TavernKeep.saveBlob:'n/a'));}")
                     .append("var bridge={noteNetActivity:function(){raw.noteNetActivity(token);},")
                     .append("saveBlob:function(n,m,b){raw.saveBlob(token,n,m,b);},")
                     .append("notify:function(t){raw.notify(token,t);},")
@@ -1200,23 +1217,46 @@ public class MainActivity extends Activity {
     }
 
     /**
-     * 按文档来源开关原生桥。
+     * 确保原生桥装在这个 WebView 上，**只装一次、永不移除**。
      *
-     * <p>允许登录页在壳内加载之后，非服务器页面也会进入这个 WebView。虽然接口方法本身
-     * 都带 token 校验，但"第三方页面根本看不到 window.TavernKeep"才是干净的做法——
-     * 少一层可被探测的攻击面，也省得以后新增方法时忘了加校验。</p>
+     * <p>原来的写法是每次 {@code onPageStarted} 按来源 add 或 remove 一次，
+     * 而 {@code createWebView} 里已经 add 过一遍。Android 的
+     * {@code addJavascriptInterface} 对同名接口重复调用、或者
+     * {@code removeJavascriptInterface} 之后再 add 同名，都可能让渲染进程里
+     * 的接口对象失效——页面上 {@code window.TavernKeep} 直接不存在，
+     * 而且没有任何报错。</p>
+     *
+     * <p>真机日志就是这么暴露的：whale.19 上导出连报 10 次
+     * {@code [tk-dl] 导出: 原生接口不可用}，连 Toast 都弹不出来
+     * （notify 也走同一个桥）。钩子在跑，但桥没了。</p>
+     *
+     * <p>安全性不靠"隐藏接口"：每个接口方法第一件事都是 {@code isTrustedPage(token)}，
+     * 校验 token + 当前主文档与服务器同源。token 是每次导航重新生成的 32 字节随机数，
+     * 只存在于同源顶层文档的注入闭包里，从不暴露到 {@code window}。
+     * 页面一导航 {@link BridgeSession#beginDocument} 就把旧 token 清掉，
+     * 所以第三方页面即使能看到 {@code window.TavernKeep} 也调不动任何方法。</p>
      */
-    private void setBridgeEnabled(WebView webView, boolean enabled) {
+    private void ensureBridge(WebView webView) {
         if (webView == null) {
             return;
         }
+        if (this.bridgeWebView == webView) {
+            return;
+        }
         try {
-            if (enabled) {
-                webView.addJavascriptInterface(new WebAppInterface(this), "TavernKeep");
-            } else {
-                webView.removeJavascriptInterface("TavernKeep");
-            }
-        } catch (Throwable ignored) {
+            webView.addJavascriptInterface(new WebAppInterface(this), "TavernKeep");
+            this.bridgeWebView = webView;
+            PerfLog.i(TAG, "bridge installed on webview "
+                    + Integer.toHexString(System.identityHashCode(webView)));
+        } catch (Throwable e) {
+            PerfLog.w(TAG, "bridge install failed: " + e);
+        }
+    }
+
+    /** 桥被彻底销毁（渲染进程重建 / Activity 销毁）时清掉登记，下次重新装。 */
+    private void markBridgeGone(WebView webView) {
+        if (this.bridgeWebView == webView) {
+            this.bridgeWebView = null;
         }
     }
 
@@ -1989,10 +2029,9 @@ public class MainActivity extends Activity {
 
         @Override
         public void onPageStarted(WebView webView, String str, Bitmap bitmap) {
-            // 登录页一旦被允许在壳内加载，它就和酒馆共用同一个 WebView。原生接口是
-            // WebView 级的，这里按文档来源开关：只有服务器自己的页面才拿得到 TavernKeep。
-            MainActivity.this.setBridgeEnabled(webView,
-                    UrlKit.isTrustedMainUrl(str, MainActivity.this.serverUrl));
+            // 桥不在这里增删了：只保证装着（幂等），永不移除。
+            // 安全由 token 校验保证，见 ensureBridge 的说明。
+            MainActivity.this.ensureBridge(webView);
             // 新的一次导航开始，上一次的失败提示先收起来；真失败会在 onReceivedError 里再亮。
             MainActivity.this.hideConnectionBar();
             MainActivity.this.authRetryCount = 0;
@@ -2247,6 +2286,8 @@ public class MainActivity extends Activity {
             if (MainActivity.this.webView == webView) {
                 MainActivity.this.webView = null;
             }
+            // 这个 WebView 马上要销毁：登记清掉，重建后 ensureBridge 会重新装上。
+            MainActivity.this.markBridgeGone(webView);
             try {
                 webView.setDownloadListener(null);
             } catch (Exception ignored) {

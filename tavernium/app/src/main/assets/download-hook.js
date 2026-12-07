@@ -37,11 +37,24 @@
             console.error('[tk-dl] ' + where + ': ' + detail);
         } catch (e) {
         }
+        var notified = false;
         try {
-            if (bridge && typeof bridge.notify === 'function') {
+            if (bridge && typeof bridge.notify === 'function'
+                    && window.TavernKeep && typeof window.TavernKeep.notify === 'function') {
                 bridge.notify(text);
+                notified = true;
             }
         } catch (e) {
+        }
+        // 桥断了（接口对象没了）时 notify 也调不通，用户一个提示都看不到。
+        // 退回 alert，它走的是 WebView 自己的对话框，不依赖原生接口。
+        if (!notified) {
+            try {
+                if (typeof alert === 'function') {
+                    alert(text);
+                }
+            } catch (e2) {
+            }
         }
     }
 
