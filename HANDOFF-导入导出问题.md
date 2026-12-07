@@ -175,10 +175,11 @@ assets/reply-notifications.js 3727
 3. 用户是从哪个来源选的 PNG（「文件」应用 / 相册 / 微信 / 云盘）。
    不同 provider 给的 `DISPLAY_NAME` 质量差别很大，有的只给纯数字 ID、没有扩展名。
    **这一点必须问用户**，我还没问。
-4. 权限。截图显示应用「未授予任何权限」。理论上 `ACTION_OPEN_DOCUMENT` 走 SAF 不需要存储权限，
-   但如果某个 ROM 的实现依赖 `READ_MEDIA_IMAGES`，缺权限可能让选中结果读不出来。
-   `AndroidManifest.xml` 里只有 `WRITE_EXTERNAL_STORAGE(maxSdkVersion=28)`，
-   **完全没有 `READ_MEDIA_IMAGES` / `READ_EXTERNAL_STORAGE`**。这在 Android 13+ 上是个空白。
+4. 权限。截图显示应用「未授予任何权限」，原本 `AndroidManifest.xml` 里只有
+   `WRITE_EXTERNAL_STORAGE(maxSdkVersion=28)`，**没有 `READ_MEDIA_IMAGES` /
+   `READ_EXTERNAL_STORAGE`**。whale.17 已补上这两条（`READ_EXTERNAL_STORAGE` 限 32 及以下），
+   但未验证是否解决问题——需要用户在系统里允许权限后复测。
+   理论上 `ACTION_OPEN_DOCUMENT` 走 SAF 不需要存储权限，但部分 ROM 的实现依赖它。
 
 ---
 
@@ -206,7 +207,7 @@ assets/reply-notifications.js 3727
 3. **我没有真机调试能力。** 所有验证都是 node 模拟 + 真 Chromium 复现，
    这两者都模拟不了「实际 WebView 里注入串在什么 origin 下执行」。
    我加的 `showHookSelfCheck()`（调试菜单 → 钩子自检）就是为此补的，
-   但**要等下一个包发出去才能用**。
+   **whale.17 已发布，这个功能现在就能用**。
 
 4. **我不确定 `setAllowContentAccess(true)` 是不是真修对了。**
    如果注入本来就没跑，那这个改动和导入失败无关，改它等于白改。
@@ -220,12 +221,13 @@ assets/reply-notifications.js 3727
    复现导入和导出各一次 → 导出日志 → 把 `tavernium-logs-*.zip` 拿出来。
    日志里搜 `[tk-dl]`、`[tk-file]`、`WebConsole`、`inject` 就能看到钩子有没有执行。
 
-2. **用新加的「钩子自检」拿到注入真相。**
-   这个功能已经在 `whale-download-fix` 分支的代码里（`showHookSelfCheck()`），
-   但还没发版。它能直接显示：
+2. **用「钩子自检」拿到注入真相。**
+   `whale.17` 已发布，功能可用：主菜单 → 更新、调试与其他设置 → 调试与诊断 → 钩子自检。
+   它直接显示页面里注入标志位的实际值：
    - `pageOrigin` vs 服务器 origin 是否一致（守卫有没有挡住）
    - `blobHook` / `fileProbe` / `hasBridge` 各自有没有装上
    这一条能一刀切开「没注入」和「注入了但钩子坏了」。
+   请把弹窗内容整段复制出来。
 
 3. **问用户三个问题**（我漏掉的）：
    - PNG 是从哪个 App 选的（文件管理器 / 相册 / 微信 / 云盘）？
