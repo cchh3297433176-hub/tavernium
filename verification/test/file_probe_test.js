@@ -35,6 +35,7 @@ function makeWindow() {
     const notified = [];
     const logs = [];
     const inputs = [];
+    const pending = [];
 
     function makeInput(id) {
         const listeners = [];
@@ -59,11 +60,41 @@ function makeWindow() {
             error(m) { logs.push(String(m)); }
         },
         MutationObserver: function () { this.observe = function () {}; },
-        setTimeout(fn) { fn(); return 1; }
+        /**
+         * 短延迟立刻跑（探针的 change 后检查），长延迟挂起来等人手动推。
+         *
+         * <p>「导入请求没发出」的检测有 3 秒等待，同步 setTimeout 会让它误报；
+         * 测试里由 __flushLong() 显式触发。</p>
+         */
+        setTimeout(fn, ms) {
+            if (ms && ms >= 1000) {
+                pending.push(fn);
+                return 2;
+            }
+            fn();
+            return 1;
+        }
     };
     win.window = win;
     win.__notified = notified;
     win.__logs = logs;
+    win.__pendingTimers = pending;
+    // 页面会用它发导入请求；探针 patchFetch 就在这个上面打包装
+    win.fetch = function (input) {
+        const url = String(typeof input === 'string' ? input : (input && input.url) || '');
+        win.__fetched = win.__fetched || [];
+        win.__fetched.push(url);
+        return Promise.resolve({
+            ok: true,
+            clone() {
+                return {json: () => Promise.resolve({file_name: url.indexOf('import') >= 0 ? '鲸.png' : undefined})};
+            }
+        });
+    };
+    win.__flushLong = function () {
+        const queued = pending.splice(0);
+        queued.forEach((fn) => fn());
+    };
     win.__addInput = function (id) {
         const input = makeInput(id);
         inputs.push(input);
@@ -232,7 +263,40 @@ function install(win) {
             check('记录了大小', pick && pick.files[0].size === 2048);
         }
 
-        console.log('PASSED: ' + passed + ' FAILED: ' + failed);
-        if (failed > 0) process.exit(1);
+        // ============ 10. 页面没发导入请求时要报出来 ============
+        // 「选完文件什么都没发生」最隐蔽的一种：文件正常、大小正常，
+        // 但酒馆因为 file.name 没扩展名而静默 return，请求根本没发。
+        {
+            const win3 = makeWindow();
+            const input = win3.__addInput('character_import_file');
+            install(win3);
+            input.files = [{name: '1000123456', size: 4096, type: ''}];
+            input.fireChange();
+            check('选到有内容但无扩展名的文件，短延迟内不打扰',
+                win3.__notified.length === 0);
+            win3.__flushLong();   // 推过 3 秒等待
+            check('3 秒后仍没发请求 → 弹提示', win3.__notified.length === 1);
+            check('提示指明了「没扩展名」这一原因',
+                /扩展名/.test(win3.__notified[0]));
+        }
+
+        // ============ 11. 发出请求后不再误报 ============
+        {
+            const win4 = makeWindow();
+            const input = win4.__addInput('character_import_file');
+            const sandbox4 = install(win4);
+            input.files = [{name: '鲸.png', size: 2048, type: 'image/png'}];
+            input.fireChange();
+            // 模拟页面发出导入请求
+            sandbox4.window.fetch('/api/characters/import', {method: 'POST'});
+            setImmediate(() => {
+                const before = win4.__notified.length;
+                win4.__flushLong();
+                check('请求已发出时不报「没发请求」',
+                    win4.__notified.length === before);
+                console.log('PASSED: ' + passed + ' FAILED: ' + failed);
+                if (failed > 0) process.exit(1);
+            });
+        }
     });
 }

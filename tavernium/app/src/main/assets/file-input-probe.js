@@ -23,6 +23,15 @@
         return lastPick;
     };
 
+    /**
+     * 上一次选择之后，页面有没有真的把 /api/characters/import 请求发出去。
+     *
+     * <p>这是区分「页面没收到文件」和「收到了但酒馆自己静默 return」的唯一办法：
+     * 前者请求根本不会发，后者也不会发——但两者的文件状态完全不同。</p>
+     */
+    var pickWatch = null;   // { at, files: [{name, size, ext}], sent: false }
+    var IMPORT_WAIT_MS = 3000;
+
     function notify(text) {
         try {
             if (bridge && typeof bridge.notify === 'function') {
@@ -67,15 +76,52 @@
                 if (allEmpty) {
                     notify('文件读不到内容：' + names
                         + '。如果一直这样，换从「文件」应用选，别从云盘/相册选');
-                } else {
-                    console.log('[tk-file] picked ' + names);
+                    return;
                 }
+                console.log('[tk-file] picked ' + names);
+
+                // 文件读得到：页面接下来应该发 /api/characters/import。
+                // 3 秒内没发出去，就是酒馆自己的静默 return —— 最常见的原因是
+                // file.name 没有扩展名（importCharacter 第一行判断），或者 change
+                // 处理里 files 被认为为空。这两种都不会弹任何提示。
+                var exts = [];
+                for (var j = 0; j < files.length && j < 8; j++) {
+                    var e = (String(files[j].name).match(/\.(\w+)$/) || [])[1];
+                    exts.push(e ? e.toLowerCase() : null);
+                }
+                pickWatch = {at: Date.now(), files: docsOf(files), sent: false, checked: false};
+                var expected = pickWatch;
+                setTimeout(function () {
+                    try {
+                        if (!expected || expected !== pickWatch || expected.sent) return;
+                        expected.checked = true;
+                        var missingExt = exts.some(function (x) { return !x; });
+                        if (missingExt) {
+                            notify('导入没进行：文件没有扩展名（' + names
+                                + '）。酒馆靠扩展名判断类型，没有就直接跳过');
+                        } else {
+                            notify('导入没进行：页面没有发出导入请求（已等 3 秒）。'
+                                + '文件是 ' + names + '，可能是酒馆初始化未完成或页面报错');
+                        }
+                        console.warn('[tk-file] import request missing, pick=' + names);
+                    } catch (e) {
+                    }
+                }, IMPORT_WAIT_MS);
                 return;
             }
             // 文件数量没变但内容变了，说明同一个文件重选，不重复提示
             console.log('[tk-file] reselected ' + names);
         } catch (e) {
         }
+    }
+
+    /** 只取名字和大小，用于自检展示与「请求有没有发出」的判定。 */
+    function docsOf(files) {
+        var out = [];
+        for (var i = 0; i < files.length && i < 8; i++) {
+            out.push({name: files[i].name, size: files[i].size});
+        }
+        return out;
     }
 
     function attach(input) {
@@ -150,6 +196,10 @@
      * 不干扰酒馆自己的逻辑。失败时酒馆自己会弹 toastr，这里不重复。</p>
      */
     function reportImport(url, responsePromise) {
+        // 请求发出去了：标记一下，3 秒的「没发出去」检测就不会误报
+        if (pickWatch) {
+            pickWatch.sent = true;
+        }
         try {
             responsePromise.then(function (response) {
                 try {
