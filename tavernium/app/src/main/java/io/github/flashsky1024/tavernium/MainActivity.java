@@ -7,6 +7,7 @@ package io.github.flashsky1024.tavernium;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.ClipData;
 import android.content.ContentValues;
 import android.content.DialogInterface;
 import android.content.Intent;
@@ -72,8 +73,11 @@ import java.net.URL;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
@@ -96,9 +100,9 @@ public class MainActivity extends Activity {
      */
     private static final String JS_ERROR_HOOK = "(function(){try{if(window.__tkErrHooked)return;window.__tkErrHooked=1;var n=0,t=0;function r(m){var now=Date.now();if(now-t>1000){n=0;t=now;}if(++n>5)return;console.error('[tk-js] '+m);}function dg(el){try{var s=el.tagName||'?';if(el.id)s+='#'+el.id;var c=el.className;if(typeof c==='string'&&c.trim())s+='.'+c.trim().split(' ').slice(0,3).join('.');var p=el.parentElement;if(!p)return s+'{detached}';var ps=p.tagName;if(p.id)ps+='#'+p.id;var pc=p.className;if(typeof pc==='string'&&pc.trim())ps+='.'+pc.trim().split(' ').slice(0,2).join('.');return s+' in '+ps}catch(e){return '?'}}window.addEventListener('error',function(e){var x=e.target;if(x&&(x.src||x.href)){try{if(x.tagName==='IMG'){if(x.naturalWidth===1){return;}if(x.hasAttribute&&x.hasAttribute('src')){var _s=x.getAttribute('src');if(_s!==null&&String(_s).trim()===''){return;}}}}catch(_e0){}var u=String(x.src||x.href);if(u.length>110)u=u.slice(0,107)+'...';var h=String(x.outerHTML||'');if(h.length>130)h=h.slice(0,130)+'...';r('resource failed: '+(x.tagName||'?')+' '+u+' | el='+dg(x)+' | connected='+(x.isConnected===false?'no':'yes')+' | html='+h);return;}r((e.message||'error')+' @ '+(e.filename||'?')+':'+(e.lineno||0));},true);window.addEventListener('unhandledrejection',function(e){var y=e.reason;r('unhandled rejection: '+(y&&y.message?y.message:String(y)));});}catch(e){}})();";
 
-    /** 心跳 + 下载接管 + JS 错误捕获，一次性拼成注入串；下载钩子来自 assets/download-hook.js。 */
+    /** 心跳 + 下载接管 + 文件选择探针 + JS 错误捕获，一次性拼成注入串；后两者来自 assets。 */
     private String injectJs() {
-        return HEARTBEAT_JS + this.downloadScript + JS_ERROR_HOOK;
+        return HEARTBEAT_JS + this.downloadScript + this.fileProbeScript + JS_ERROR_HOOK;
     }
 
     private static final long HEARTBEAT_INTERVAL_MS = 30000L;
@@ -112,6 +116,31 @@ public class MainActivity extends Activity {
             "公网地址需要 https://；http:// 仅限私有网络（含 Tailscale 等组网）或手动信任的地址。";
     private static final int FILE_CHOOSER_REQUEST = 1001;
     private static final int REPLY_PERMISSION_REQUEST = 1002;
+
+    /**
+     * WebView 的 {@code FileChooserParams.getAcceptTypes()} 返回的是页面 accept 属性的原样内容，
+     * 酒馆那张卡写的是 {@code ".json, image/png, .yaml, .yml, .charx, .byaf"} ——
+     * 下划线形式的扩展名不是合法 MIME，直接塞进 {@code setType()} 会让选择器过滤成空。
+     * 这里只把能对上的扩展名翻译成 MIME，翻译不出来的忽略。
+     */
+    private static final Map<String, String> MIME_OF_EXTENSION = new HashMap<>();
+
+    static {
+        MIME_OF_EXTENSION.put(".png", "image/png");
+        MIME_OF_EXTENSION.put("png", "image/png");
+        MIME_OF_EXTENSION.put(".jpg", "image/jpeg");
+        MIME_OF_EXTENSION.put(".jpeg", "image/jpeg");
+        MIME_OF_EXTENSION.put(".webp", "image/webp");
+        MIME_OF_EXTENSION.put(".gif", "image/gif");
+        MIME_OF_EXTENSION.put(".json", "application/json");
+        MIME_OF_EXTENSION.put("json", "application/json");
+        MIME_OF_EXTENSION.put(".yaml", "application/yaml");
+        MIME_OF_EXTENSION.put(".yml", "application/yaml");
+        MIME_OF_EXTENSION.put(".txt", "text/plain");
+        MIME_OF_EXTENSION.put(".charx", "application/zip");
+        MIME_OF_EXTENSION.put(".byaf", "application/octet-stream");
+    }
+
     private static final String PREFS_NAME = "tavernkeep_prefs";
     private static final String PREF_KEEP_SCREEN_ON = "keep_screen_on";
     private static final String PREF_PASS = "basic_auth_pass";
@@ -244,6 +273,8 @@ public class MainActivity extends Activity {
      * 塞进一行字符串既没法读也没法验证。</p>
      */
     private String downloadScript = EMPTY;
+    /** 文件选择探针（assets/file-input-probe.js）：把导入的静默失败变成可见提示。 */
+    private String fileProbeScript = EMPTY;
     private PowerManager.WakeLock netWakeLock;
     private ValueCallback<Uri[]> filePathCallback;
     private Handler handler;
@@ -346,6 +377,27 @@ public class MainActivity extends Activity {
         }
     };
 
+    /**
+     * 读 assets 里的注入脚本。
+     *
+     * <p>缺失时返回空串而不是 null：拼进注入串后等于什么都没加，页面照常能用。
+     * 注入脚本失败不该让整个应用打不开。</p>
+     */
+    private String readAsset(String name) {
+        try (InputStream in = getAssets().open(name)) {
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] buffer = new byte[8192];
+            int n;
+            while ((n = in.read(buffer)) != -1) {
+                out.write(buffer, 0, n);
+            }
+            return new String(out.toByteArray(), StandardCharsets.UTF_8);
+        } catch (IOException e) {
+            PerfLog.w(TAG, "asset unavailable: " + name);
+            return EMPTY;
+        }
+    }
+
     @Override
     protected void onCreate(Bundle bundle) {
         super.onCreate(bundle);
@@ -363,28 +415,9 @@ public class MainActivity extends Activity {
         PerfLog.init(this);
         PerfLog.setVerbose(this.prefs.getBoolean(PREF_VERBOSE_LOG, false));
         this.replyNotifier = new ReplyNotifier(this);
-        try (InputStream in = getAssets().open("reply-notifications.js")) {
-            ByteArrayOutputStream out = new ByteArrayOutputStream();
-            byte[] buffer = new byte[4096];
-            int n;
-            while ((n = in.read(buffer)) != -1) {
-                out.write(buffer, 0, n);
-            }
-            this.replyScript = new String(out.toByteArray(), StandardCharsets.UTF_8);
-        } catch (IOException e) {
-            PerfLog.w(TAG, "reply notification hook unavailable");
-        }
-        try (InputStream in = getAssets().open("download-hook.js")) {
-            ByteArrayOutputStream out = new ByteArrayOutputStream();
-            byte[] buffer = new byte[8192];
-            int n;
-            while ((n = in.read(buffer)) != -1) {
-                out.write(buffer, 0, n);
-            }
-            this.downloadScript = new String(out.toByteArray(), StandardCharsets.UTF_8);
-        } catch (IOException e) {
-            PerfLog.w(TAG, "download hook unavailable");
-        }
+        this.replyScript = readAsset("reply-notifications.js");
+        this.downloadScript = readAsset("download-hook.js");
+        this.fileProbeScript = readAsset("file-input-probe.js");
         try {
             // 进程 fork 时刻：与 onPageFinished 相减得到真实冷启动耗时
             this.processStartMs = Process.getStartElapsedRealtime();
@@ -645,9 +678,20 @@ public class MainActivity extends Activity {
         // 就不能再让它顺手读到本地文件系统。默认值在新 WebView 上已关，这里显式钉死。
         try {
             settings.setAllowFileAccess(false);
-            settings.setAllowContentAccess(false);
             settings.setAllowFileAccessFromFileURLs(false);
             settings.setAllowUniversalAccessFromFileURLs(false);
+        } catch (Exception ignored) {
+        }
+        // allowContentAccess 必须开着：它挡的是 file:// 直读，而 content:// 是另一条路。
+        // 导入角色卡/世界书/预设靠系统文件选择器返回 content:// Uri，渲染进程要用
+        // ContentResolver 才能读到字节、拿到文件名。关掉之后 WebView 里 <input type=file>
+        // 选中的文件读不出内容，页面拿到的 File 没有扩展名——SillyTavern 的 importCharacter
+        // 第一行 `if (!ext || !['json','png',...].includes(ext[1])) return;` 直接静默返回，
+        // 用户看到的就是「选了 png 没反应」，连报错都没有。
+        // 安全性不受影响：这个开关只放行 content:// provider，且页面本身能访问哪些
+        // provider 仍由系统按 Uri 权限授予；file:// 那条路上面已经关死了。
+        try {
+            settings.setAllowContentAccess(true);
         } catch (Exception ignored) {
         }
         try {
@@ -674,25 +718,31 @@ public class MainActivity extends Activity {
             @Override
             public boolean onShowFileChooser(WebView webView2, ValueCallback<Uri[]> valueCallback,
                                              WebChromeClient.FileChooserParams fileChooserParams) {
+                // 上一个还没交还就再点一次：先把旧的归还（null），否则 WebView 会一直等它，
+                // 之后所有文件选择都不再弹窗——这也是「点了没反应」的一种。
                 if (MainActivity.this.filePathCallback != null) {
                     MainActivity.this.filePathCallback.onReceiveValue(null);
+                    MainActivity.this.filePathCallback = null;
                 }
                 MainActivity.this.filePathCallback = valueCallback;
-                Intent intent = new Intent("android.intent.action.OPEN_DOCUMENT");
-                intent.addCategory("android.intent.category.OPENABLE");
-                intent.setType("*/*");
-                try {
-                    if (fileChooserParams.getMode() == WebChromeClient.FileChooserParams.MODE_OPEN) {
-                        intent.putExtra("android.intent.extra.ALLOW_MULTIPLE", true);
-                    }
-                } catch (Exception unused) {
-                }
+                Intent intent = buildFileChooserIntent(fileChooserParams);
                 try {
                     MainActivity.this.startActivityForResult(intent, FILE_CHOOSER_REQUEST);
                     return true;
-                } catch (Exception unused2) {
-                    MainActivity.this.filePathCallback = null;
-                    return false;
+                } catch (Exception e) {
+                    // 定制 ROM 可能裁掉 DocumentsUI。退回旧接口，比直接没反应强。
+                    PerfLog.w(TAG, "file chooser failed: " + e);
+                    try {
+                        MainActivity.this.startActivityForResult(
+                                buildLegacyFileChooserIntent(fileChooserParams), FILE_CHOOSER_REQUEST);
+                        return true;
+                    } catch (Exception e2) {
+                        PerfLog.w(TAG, "file chooser fallback failed: " + e2);
+                        MainActivity.this.filePathCallback = null;
+                        Toast.makeText(MainActivity.this, "没有可用的文件选择器",
+                                Toast.LENGTH_SHORT).show();
+                        return false;
+                    }
                 }
             }
 
@@ -4320,29 +4370,192 @@ public class MainActivity extends Activity {
         }
     }
 
+    /**
+     * 按页面声明的 accept / multiple 生成选择器 Intent。
+     *
+     * <p>用 {@link WebChromeClient.FileChooserParams#createIntent()} 而不是手写：
+     * 它会把 input 的 accept 翻译成 MIME/扩展名过滤、带上 multiple 与读权限标志。
+     * 手写版本一律 {@code */*} 且不管 accept，用户在选择器里能选到任何文件，
+     * 选完才发现类型不对——排除这类「选了但页面不认」的输入。</p>
+     *
+     * <p>createIntent() 可能抛异常（老内核、定制 ROM），调用方有兜底。</p>
+     */
+    private Intent buildFileChooserIntent(WebChromeClient.FileChooserParams params) {
+        if (params != null) {
+            try {
+                Intent intent = params.createIntent();
+                if (intent != null) {
+                    intent.addCategory(Intent.CATEGORY_OPENABLE);
+                    intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                    return intent;
+                }
+            } catch (Exception e) {
+                PerfLog.w(TAG, "createIntent failed: " + e);
+            }
+        }
+        return buildLegacyFileChooserIntent(params);
+    }
+
+    /** 兜底：createIntent() 不可用时手写 ACTION_OPEN_DOCUMENT，行为尽量贴近默认。 */
+    private Intent buildLegacyFileChooserIntent(WebChromeClient.FileChooserParams params) {
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("*/*");
+        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        // 页面里那个 input 带 multiple，多选才有意义
+        intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+        try {
+            if (params != null) {
+                // accept 里多是 .png/.json 这类扩展名，不是合法 MIME；能映射的映射，
+                // 映射不出来的直接忽略，别让选择器因为一个怪值整个变成空过滤。
+                String[] accepts = params.getAcceptTypes();
+                if (accepts != null && accepts.length > 0) {
+                    List<String> mimes = new ArrayList<>();
+                    for (String a : accepts) {
+                        if (a == null) {
+                            continue;
+                        }
+                        String item = a.trim().toLowerCase(Locale.ROOT);
+                        if (item.isEmpty()) {
+                            continue;
+                        }
+                        String mime = item.indexOf('/') > 0 ? item : MIME_OF_EXTENSION.get(item);
+                        if (mime != null && !mimes.contains(mime)) {
+                            mimes.add(mime);
+                        }
+                    }
+                    if (!mimes.isEmpty()) {
+                        intent.putExtra(Intent.EXTRA_MIME_TYPES, mimes.toArray(new String[0]));
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return intent;
+    }
+
     @Override
     protected void onActivityResult(int i, int i2, Intent intent) {
         if (i == FILE_CHOOSER_REQUEST) {
-            if (this.filePathCallback == null) {
+            ValueCallback<Uri[]> callback = this.filePathCallback;
+            if (callback == null) {
                 return;
             }
+            this.filePathCallback = null;
             Uri[] uriArr = null;
-            if (i2 == RESULT_OK && intent != null) {
-                if (intent.getClipData() != null) {
-                    int itemCount = intent.getClipData().getItemCount();
-                    uriArr = new Uri[itemCount];
-                    for (int i3 = 0; i3 < itemCount; i3++) {
-                        uriArr[i3] = intent.getClipData().getItemAt(i3).getUri();
-                    }
-                } else if (intent.getData() != null) {
-                    uriArr = new Uri[]{intent.getData()};
+            if (i2 == RESULT_OK) {
+                // 官方解析：先看 clipData（多选），再回落到 data。直接读 intent.getData()
+                // 在多选时拿不到东西，等于「选了好几个什么都没发生」。
+                try {
+                    uriArr = WebChromeClient.FileChooserParams.parseResult(i2, intent);
+                } catch (Exception e) {
+                    PerfLog.w(TAG, "parseResult failed: " + e);
+                }
+                if (uriArr == null || uriArr.length == 0) {
+                    uriArr = collectPickedUris(intent);
                 }
             }
-            this.filePathCallback.onReceiveValue(uriArr);
-            this.filePathCallback = null;
+            if (uriArr == null || uriArr.length == 0) {
+                // 用户取消：必须归还 null，否则 WebView 之后不再弹选择器
+                callback.onReceiveValue(null);
+                return;
+            }
+            PerfLog.i(TAG, "file chooser: " + uriArr.length + " file(s), first="
+                    + TextKit.shortUrl(String.valueOf(uriArr[0])));
+            logPickedFiles(uriArr);
+            callback.onReceiveValue(uriArr);
             return;
         }
         super.onActivityResult(i, i2, intent);
+    }
+
+    /**
+     * 把选中文件的真实情况记进日志：显示名、大小、能否打开。
+     *
+     * <p>导入失败在页面侧是两种静默 return——拿不到扩展名，或者 files 为空，
+     * 用户看到的就是「选了文件没反应」，前端一个提示都不弹。原生这边先把
+     * URI 到底能不能读、读出来叫什么、多大记下来，下次再出问题不用靠猜。
+     * 读不到的直接弹提示，不装死。</p>
+     */
+    private void logPickedFiles(Uri[] uris) {
+        if (uris == null || uris.length == 0) {
+            return;
+        }
+        StringBuilder report = new StringBuilder("picked");
+        boolean unreadable = false;
+        for (Uri uri : uris) {
+            if (uri == null) {
+                continue;
+            }
+            String name = null;
+            long size = -1L;
+            try {
+                android.database.Cursor c = getContentResolver().query(uri,
+                        new String[]{android.provider.OpenableColumns.DISPLAY_NAME,
+                                android.provider.OpenableColumns.SIZE}, null, null, null);
+                if (c != null) {
+                    try {
+                        if (c.moveToFirst()) {
+                            name = c.getString(0);
+                            if (!c.isNull(1)) {
+                                size = c.getLong(1);
+                            }
+                        }
+                    } finally {
+                        c.close();
+                    }
+                }
+            } catch (Exception e) {
+                PerfLog.w(TAG, "query picked file failed: " + e);
+            }
+            if (name == null) {
+                name = uri.getLastPathSegment();
+            }
+            boolean openable;
+            try {
+                openable = getContentResolver().openInputStream(uri) != null;
+            } catch (Exception e) {
+                openable = false;
+            }
+            if (!openable) {
+                unreadable = true;
+            }
+            report.append(" {name=").append(name)
+                    .append(", size=").append(size)
+                    .append(", openable=").append(openable)
+                    .append(", uri=").append(TextKit.shortUrl(uri.toString()))
+                    .append('}');
+        }
+        PerfLog.i(TAG, "file chooser " + report);
+        if (unreadable) {
+            Toast.makeText(this, "选中的文件读不到，换个来源再试（比如从「文件」而不是云盘选）",
+                    Toast.LENGTH_LONG).show();
+        }
+    }
+
+    /** 手工兜底：parseResult 为空时自己从 clipData / data 里取，去重。 */
+    private static Uri[] collectPickedUris(Intent intent) {
+        if (intent == null) {
+            return null;
+        }
+        List<Uri> picked = new ArrayList<>();
+        try {
+            ClipData clip = intent.getClipData();
+            if (clip != null) {
+                for (int n = 0; n < clip.getItemCount(); n++) {
+                    Uri u = clip.getItemAt(n).getUri();
+                    if (u != null && !picked.contains(u)) {
+                        picked.add(u);
+                    }
+                }
+            }
+            Uri data = intent.getData();
+            if (data != null && !picked.contains(data)) {
+                picked.add(data);
+            }
+        } catch (Exception ignored) {
+        }
+        return picked.isEmpty() ? null : picked.toArray(new Uri[0]);
     }
 
     private void showCustomView(View view, WebChromeClient.CustomViewCallback callback) {

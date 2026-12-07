@@ -101,6 +101,9 @@ def main():
                                app / "app/src/main/assets/download-hook.js"], 30)
     run("st_exports_test", ["node", here / "test/st_exports_test.js",
                             app / "app/src/main/assets/download-hook.js"], 30)
+    run("file_import_test", ["node", here / "test/file_import_test.js"], 30)
+    run("file_probe_test", ["node", here / "test/file_probe_test.js",
+                            app / "app/src/main/assets/file-input-probe.js"], 30)
     run("injected_bridge_test", ["node", here / "test/injected_bridge_test.js",
                                  tmp / "injected_bridge.js"], 30)
     (out / "summary.json").write_text(json.dumps(summaries, ensure_ascii=False, indent=2), encoding="utf-8")
