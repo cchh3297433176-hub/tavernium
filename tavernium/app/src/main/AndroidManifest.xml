@@ -15,6 +15,13 @@
     <uses-permission
         android:name="android.permission.WRITE_EXTERNAL_STORAGE"
         android:maxSdkVersion="28"/>
+    <!-- 导入角色卡/世界书走系统文件选择器，正常走 SAF 不需要权限；但部分 ROM
+         的文件选择器实现依赖 READ_MEDIA_IMAGES / READ_EXTERNAL_STORAGE 才能把
+         选中文件的字节交回来。缺这两条时表现为「选了文件、页面拿不到内容」。 -->
+    <uses-permission
+        android:name="android.permission.READ_EXTERNAL_STORAGE"
+        android:maxSdkVersion="32"/>
+    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES"/>
 
     <!-- allowBackup=false：SharedPreferences 里存着服务器地址、Basic 凭据与登录 Cookie，
          备份文件落在云端或另一台设备上等于凭据外泄。应用数据只有这些，没有需要备份的内容。

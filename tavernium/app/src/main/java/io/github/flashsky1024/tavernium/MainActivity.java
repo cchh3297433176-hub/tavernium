@@ -3458,6 +3458,7 @@ public class MainActivity extends Activity {
                 "查看性能报告",
                 "导出日志（含崩溃记录）",
                 "查看运行日志",
+                "钩子自检（看注入到底跑没跑）",
                 "网络：清空不可达域名",
                 batteryWhitelisted ? "电池优化：已加入白名单（点击查看）"
                         : "电池优化：受限（点击加入白名单）"
@@ -3509,13 +3510,72 @@ public class MainActivity extends Activity {
                 showLogViewer();
                 return;
             case 5:
-                showSlowHostDialog();
+                showHookSelfCheck();
                 return;
             case 6:
+                showSlowHostDialog();
+                return;
+            case 7:
                 openBatteryOptimizationSettings();
                 return;
             default:
         }
+    }
+
+    /**
+     * 钩子自检：直接问页面「几个注入标志位到底在不在」。
+     *
+     * <p>导入和导出同时失效时，最可能的原因不是某条钩子写错了，而是注入串压根没执行。
+     * 注入串最外层有一条守卫：{@code location.origin !== 服务器 origin} 就直接 return，
+     * 整串（心跳、下载钩子、导入探针、FrameRate）全部不生效，且没有任何提示。
+     * 这个自检把守卫两侧的实际值都打出来，一眼能看出是"没注入"还是"注入了但钩子没装上"。</p>
+     */
+    private void showHookSelfCheck() {
+        WebView wv = this.webView;
+        if (wv == null) {
+            Toast.makeText(this, "WebView 还没创建", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        String expected = UrlKit.originOf(this.serverUrl);
+        String js = "(function(){try{var o={};o.pageOrigin=location.origin;"
+                + "o.topIsSelf=(window.top===window);"
+                + "o.hasBridge=!!window.TavernKeep;"
+                + "o.blobHook=!!window.__tkBlobHooked;"
+                + "o.fileProbe=!!window.__tkFileProbe;"
+                + "o.rafHook=!!window.__tkRafHooked;"
+                + "o.errHook=!!window.__tkErrHooked;"
+                + "o.hb=!!window.__tkHb;"
+                + "o.anchorPatched=!!(window.HTMLAnchorElement&&window.HTMLAnchorElement.prototype.__tkDlPatched);"
+                + "o.docClickHooked=!!(document.__tkDlDoc===1);"
+                + "o.fileInputs=document.querySelectorAll('input[type=file]').length;"
+                + "o.bridgeRefreshed=typeof window.__tkRefreshBridge==='function';"
+                + "return JSON.stringify(o);}catch(e){return 'ERR:'+(e&&e.message);}})()";
+        wv.evaluateJavascript(js, new ValueCallback<String>() {
+            @Override
+            public void onReceiveValue(String value) {
+                // evaluateJavascript 交回的是 JSON 字符串字面量（外层带引号并转义）
+                String text = value == null ? "null" : value;
+                try {
+                    if (text.length() > 1 && text.startsWith("\"")) {
+                        text = text.substring(1, text.length() - 1)
+                                .replace("\\\"", "\"").replace("\\\\", "\\");
+                    }
+                } catch (Exception ignored) {
+                }
+                String shown = "服务器 origin: " + (expected.isEmpty() ? "(空)" : expected)
+                        + "\n\n页面返回:\n" + text
+                        + "\n\n判读:\n"
+                        + "· pageOrigin 与服务器 origin 不一致 → 注入被最外层守卫挡住，全部钩子失效\n"
+                        + "· blobHook / fileProbe 任一为 false → 注入跑了但对应脚本没装\n"
+                        + "· hasBridge 为 false → 页面不是同源顶层文档，原生接口没开";
+                PerfLog.i(TAG, "hook self-check: expected=" + expected + " got=" + text);
+                new AlertDialog.Builder(MainActivity.this)
+                        .setTitle("钩子自检")
+                        .setMessage(shown)
+                        .setPositiveButton("关闭", null)
+                        .show();
+            }
+        });
     }
 
     // ---------------- 联网更新 ----------------
