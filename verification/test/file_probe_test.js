@@ -384,6 +384,47 @@ function install(win, options) {
                     check('背景图上传不同名询问', asked === null);
                 }
 
+                // ============ 16. 21:11 那次误报的回归 ============
+                // 酒馆的 change 监听注册得更早，请求在我们创建 pickWatch 之前就发出去了。
+                // 只看 pickWatch.sent 会误判成「没发出请求」。必须用时间戳兜底。
+                {
+                    const w = makeWindow();
+                    const input = w.__addInput('character_import_file');
+                    const sb = install(w);
+                    input.files = [{name: 'Image_1.png', size: 2048, type: 'image/png'}];
+                    // 模拟「请求先发、我们的监听后跑」
+                    sb.window.fetch('/api/characters/import', {method: 'POST'});
+                    input.fireChange();
+                    w.__flushLong();
+                    check('请求先于探针发出时不误报',
+                        !w.__notified.some((t) => /没有发出导入请求/.test(t)));
+                }
+
+                // ============ 17. 真没发出请求时仍要报 ============
+                {
+                    const w = makeWindow();
+                    const input = w.__addInput('character_import_file');
+                    install(w);
+                    input.files = [{name: 'Image_1.png', size: 2048, type: 'image/png'}];
+                    input.fireChange();
+                    w.__flushLong();
+                    check('确实没发请求时报出来',
+                        w.__notified.some((t) => /没有发出导入请求/.test(t)));
+                }
+
+                // ============ 18. 格式不在白名单时给准确提示 ============
+                // 酒馆只认 json/png/yaml/yml/charx/byaf。选到 jpg 会静默跳过。
+                {
+                    const w = makeWindow();
+                    const input = w.__addInput('character_import_file');
+                    install(w);
+                    input.files = [{name: 'Image_1.jpg', size: 2048, type: 'image/jpeg'}];
+                    input.fireChange();
+                    w.__flushLong();
+                    check('jpg 被指出「不支持这个格式」',
+                        w.__notified.some((t) => /不支持这个格式/.test(t)));
+                }
+
                 console.log('PASSED: ' + passed + ' FAILED: ' + failed);
                 if (failed > 0) process.exit(1);
             });

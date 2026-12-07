@@ -31,6 +31,23 @@
      */
     var pickWatch = null;   // { at, files: [{name, size, ext}], sent: false }
     var IMPORT_WAIT_MS = 3000;
+    /** 最近一次 /api/characters/import 发出的时间戳（毫秒）。 */
+    var lastImportSentAt = 0;
+
+    /**
+     * 全量角色名缓存。
+     *
+     * <p>照着列表 DOM 判断同名不可靠：角色多的时候分页（实测 198 个、每页 50），
+     * 只有当前页渲染进 DOM，目标角色不在这一页就漏判。用户第二次导入同名卡
+     * 没收到询问就是这么回事。</p>
+     *
+     * <p>所以异步拉一次 {@code POST /api/characters/all} 缓存全量名单。
+     * change 事件里直接读缓存，同步判断，不阻塞导入。</p>
+     */
+    var knownNames = null;      // { 角色名: 1 }
+    var namesLoading = false;
+    var namesLoadedAt = 0;
+    var NAMES_TTL_MS = 15000;   // 导入后刷新，平时 15 秒内不重复拉
 
     function notify(text) {
         try {
@@ -89,16 +106,27 @@
                     var e = (String(files[j].name).match(/\.(\w+)$/) || [])[1];
                     exts.push(e ? e.toLowerCase() : null);
                 }
-                pickWatch = {at: Date.now(), files: docsOf(files), sent: false, checked: false};
-                var expected = pickWatch;
+                var pickedAt = Date.now();
+                pickWatch = {at: pickedAt, files: docsOf(files), sent: false, checked: false};
                 setTimeout(function () {
                     try {
-                        if (!expected || expected !== pickWatch || expected.sent) return;
-                        expected.checked = true;
+                        if (!pickWatch || pickWatch.at !== pickedAt) return;
+                        if (pickWatch.sent) return;
+                        // 关键：不能只看 pickWatch.sent。酒馆的 change 处理注册得更早、
+                        // 跑在我们前面，请求可能在 pickWatch 创建之前就发出去了。
+                        // 用时间戳兜底——这次选择之后发过 import 请求就算正常。
+                        if (lastImportSentAt >= pickedAt) return;
+                        pickWatch.checked = true;
                         var missingExt = exts.some(function (x) { return !x; });
+                        var unsupported = exts.some(function (x) {
+                            return x && ['json', 'png', 'yaml', 'yml', 'charx', 'byaf'].indexOf(x) < 0;
+                        });
                         if (missingExt) {
                             notify('导入没进行：文件没有扩展名（' + names
                                 + '）。酒馆靠扩展名判断类型，没有就直接跳过');
+                        } else if (unsupported) {
+                            notify('导入没进行：酒馆不支持这个格式（' + names
+                                + '）。角色卡只能是 png、json、yaml、yml、charx、byaf');
                         } else {
                             notify('导入没进行：页面没有发出导入请求（已等 3 秒）。'
                                 + '文件是 ' + names + '，可能是酒馆初始化未完成或页面报错');
@@ -193,30 +221,96 @@
     }
 
     /**
+     * 异步拉全量角色名，缓存在 knownNames 里。
+     *
+     * <p>走 {@code GET /csrf-token} 拿 token，再 {@code POST /api/characters/all}。
+     * 这是唯一能绕过列表分页拿到全部角色名的办法——DOM 只有当前页。</p>
+     *
+     * <p>失败就静默放弃，回落到 DOM 判断。不弹提示、不打断用户。</p>
+     */
+    function loadAllNames(force) {
+        try {
+            if (namesLoading) return;
+            if (!force && knownNames && (Date.now() - namesLoadedAt) < NAMES_TTL_MS) return;
+            if (typeof fetch !== 'function') return;
+            namesLoading = true;
+            fetch('/csrf-token', {method: 'GET'}).then(function (r) {
+                return r.json();
+            }).then(function (d) {
+                var tok = d && d.token;
+                if (!tok) throw new Error('no csrf token');
+                return fetch('/api/characters/all', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json', 'X-CSRF-Token': tok},
+                    body: '{}'
+                });
+            }).then(function (r) {
+                return r.json();
+            }).then(function (list) {
+                var names = {};
+                var n = 0;
+                for (var i = 0; i < (list ? list.length : 0); i++) {
+                    try {
+                        var file = String((list[i] && list[i].avatar) || '');
+                        var base = file.replace(/\.(png|json)$/i, '').trim();
+                        if (base) {
+                            names[base] = 1;
+                            n++;
+                        }
+                    } catch (e) {
+                    }
+                }
+                knownNames = names;
+                namesLoadedAt = Date.now();
+                namesLoading = false;
+                console.log('[tk-file] names loaded: ' + n);
+            }).catch(function (e) {
+                namesLoading = false;
+                console.log('[tk-file] names load failed: ' + ((e && e.message) || e));
+            });
+        } catch (e) {
+            namesLoading = false;
+        }
+    }
+
+    /**
      * 选中的文件里有没有和现有角色重名的；有就弹窗问要不要继续。
      *
      * <p>返回 true 表示继续导入；false 表示用户选了取消，调用方已经清空 files。</p>
      *
      * <p>酒馆本身遇到重名不会询问，只在服务端自动加后缀（卢西安 → 卢西安1），
      * 静默多出一张卡。这里补上询问。</p>
+     *
+     * <p>判断顺序：优先全量缓存（准），缓存没有时回落到列表 DOM（只覆盖当前页）。</p>
      */
     function nameExistsInImportedFiles(input) {
         try {
             var files = input.files || [];
             if (files.length === 0) return true;
             var existing = existingCharacterNames();
-            if (existing.length === 0) return true;
+            var cached = knownNames;
+            if (existing.length === 0 && !cached) {
+                // 一个来源都没有：先拉一次，但这次不拦（下次才有数据）
+                loadAllNames(true);
+                return true;
+            }
             var hits = [];
             for (var i = 0; i < files.length && i < 8; i++) {
                 var name = String(files[i].name || '')
                     .replace(/\.(png|json|yaml|yml|charx|byaf)$/i, '');
                 if (!name) continue;
-                for (var j = 0; j < existing.length; j++) {
-                    if (existing[j] === name) {
-                        hits.push(name);
-                        break;
+                var dup = false;
+                if (cached && cached[name]) {
+                    dup = true;
+                } else {
+                    for (var j = 0; j < existing.length; j++) {
+                        if (existing[j] === name) {
+                            dup = true;
+                            break;
+                        }
                     }
                 }
+                if (dup) hits.push(name);
             }
             if (hits.length === 0) return true;
             var msg = '已存在同名角色：' + hits.join('、')
@@ -322,6 +416,8 @@
                                 : '角色卡导入成功：' + name;
                             notify(text);
                             console.log('[tk-file] ' + text);
+                            // 列表变了，下次同名判断要用新名单
+                            loadAllNames(true);
                         } catch (e) {
                         }
                     }).catch(function () {
@@ -346,6 +442,13 @@
                 }
                 var promise = original.apply(this, arguments);
                 if (url.indexOf('/api/characters/import') >= 0) {
+                    // 时间戳要在这里打：酒馆的 change 处理注册得比我们早，
+                    // 请求可能发生在 pickWatch 创建之前。只靠 pickWatch.sent
+                    // 会把「已经发出去了」误判成「没发出」——21:11 那次就是这样。
+                    lastImportSentAt = Date.now();
+                    if (pickWatch) {
+                        pickWatch.sent = true;
+                    }
                     reportImport(url, promise);
                 }
                 return promise;
@@ -367,4 +470,25 @@
         }
     } catch (e) {
     }
+
+    // 页面刚开就在初始化，先等它安顿下来再拉全量名单。
+    // 拉到之后，change 里的同名判断就是准的，不受列表分页影响。
+    try {
+        if (typeof setTimeout === 'function') {
+            setTimeout(function () {
+                loadAllNames(true);
+            }, 4000);
+        }
+    } catch (e) {
+    }
+
+    // 自检弹窗里能看到名单加载状态，排查时不用猜
+    window.__tkNamesInfo = function () {
+        return {
+            loaded: !!knownNames,
+            count: knownNames ? Object.keys(knownNames).length : 0,
+            ageMs: namesLoadedAt ? (Date.now() - namesLoadedAt) : -1,
+            lastImportSentAt: lastImportSentAt
+        };
+    };
 })();
