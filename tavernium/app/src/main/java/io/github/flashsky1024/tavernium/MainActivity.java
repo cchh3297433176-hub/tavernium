@@ -4492,6 +4492,9 @@ public class MainActivity extends Activity {
                 if (intent != null) {
                     intent.addCategory(Intent.CATEGORY_OPENABLE);
                     intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                    // 允许把读权限持久化：人设流程会在裁剪框之后二次读同一个文件，
+                    // 临时授权撑不到那时候（见 takePersistableRead 的说明）
+                    intent.addFlags(Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
                     return intent;
                 }
             } catch (Exception e) {
@@ -4507,6 +4510,7 @@ public class MainActivity extends Activity {
         intent.addCategory(Intent.CATEGORY_OPENABLE);
         intent.setType("*/*");
         intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        intent.addFlags(Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
         // 页面里那个 input 带 multiple，多选才有意义
         intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
         try {
@@ -4567,11 +4571,42 @@ public class MainActivity extends Activity {
             }
             PerfLog.i(TAG, "file chooser: " + uriArr.length + " file(s), first="
                     + TextKit.shortUrl(String.valueOf(uriArr[0])));
+            // 把临时读权限转成持久权限。这是「创建用户人设没反应」的根因：
+            // 人设流程是「读文件 → 弹裁剪框等用户操作 → 再读同一个文件上传」，
+            // 中间隔几十秒，ACTION_OPEN_DOCUMENT 给的临时授权到那时可能已经失效，
+            // 第二次读到空内容 → 服务端 Jimp 报 Could not find MIME for Buffer → 400。
+            // 角色卡导入不受影响，因为它在同一个任务里直接把文件传上去，只读一次。
+            takePersistableRead(uriArr);
             logPickedFiles(uriArr);
             callback.onReceiveValue(uriArr);
             return;
         }
         super.onActivityResult(i, i2, intent);
+    }
+
+    /**
+     * 尽量把选中 Uri 的读权限持久化。
+     *
+     * <p>只有供应商支持 {@code FLAG_GRANT_PERSISTABLE_URI_PERMISSION} 时才成功，
+     * 失败完全无害——WebView 该有的临时授权还在，只是撑不过长延迟。</p>
+     */
+    private void takePersistableRead(Uri[] uris) {
+        if (uris == null) {
+            return;
+        }
+        for (Uri uri : uris) {
+            if (uri == null) {
+                continue;
+            }
+            try {
+                getContentResolver().takePersistableUriPermission(
+                        uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                PerfLog.i(TAG, "persistable grant ok: " + TextKit.shortUrl(uri.toString()));
+            } catch (Exception e) {
+                // 很常见（部分供应商不支持），不影响正常导入，不刷日志噪音
+                PerfLog.d(TAG, "persistable grant skipped: " + e);
+            }
+        }
     }
 
     /**
@@ -4617,25 +4652,86 @@ public class MainActivity extends Activity {
                 name = uri.getLastPathSegment();
             }
             boolean openable;
+            int realBytes = -1;
+            String magic = "?";
             try {
-                openable = getContentResolver().openInputStream(uri) != null;
+                InputStream probe = getContentResolver().openInputStream(uri);
+                if (probe != null) {
+                    openable = true;
+                    try {
+                        // 真读一段：能打开 ≠ 能读出内容。有些供应商 openInputStream
+                        // 返回非空但读 0 字节，页面那边就成了空文件。
+                        byte[] head = new byte[16];
+                        int n = probe.read(head);
+                        realBytes = n < 0 ? 0 : n;
+                        magic = sniffFormat(head, n < 0 ? 0 : n);
+                    } finally {
+                        try {
+                            probe.close();
+                        } catch (Exception ignored) {
+                        }
+                    }
+                } else {
+                    openable = false;
+                }
             } catch (Exception e) {
                 openable = false;
             }
-            if (!openable) {
+            if (!openable || realBytes == 0) {
                 unreadable = true;
             }
             report.append(" {name=").append(name)
-                    .append(", size=").append(size)
+                    .append(", statSize=").append(size)
+                    .append(", realBytes=").append(realBytes)
+                    .append(", magic=").append(magic)
                     .append(", openable=").append(openable)
                     .append(", uri=").append(TextKit.shortUrl(uri.toString()))
                     .append('}');
         }
         PerfLog.i(TAG, "file chooser " + report);
         if (unreadable) {
-            Toast.makeText(this, "选中的文件读不到，换个来源再试（比如从「文件」而不是云盘选）",
+            Toast.makeText(this, "选中的文件读不到内容，可能来源不稳定，换个来源（比如「文件」应用）再试",
                     Toast.LENGTH_LONG).show();
         }
+    }
+
+    /**
+     * 按文件头判断真实格式。
+     *
+     * <p>「创建用户人设没反应」查到的服务端报错是
+     * {@code Could not find MIME for Buffer}——Jimp 认不出上传的字节。
+     * 这和 {@code file.name}/{@code file.type} 是两个问题：名字可以是 .png
+     * 而内容其实是 HEIC/AVIF/WebP。这里按 magic bytes 把真实格式记下来，
+     * 下次复现能直接看出是不是格式问题，不用再猜。</p>
+     */
+    private static String sniffFormat(byte[] h, int n) {
+        if (n >= 8 && (h[0] & 0xFF) == 0x89 && h[1] == 0x50 && h[2] == 0x4E && h[3] == 0x47) {
+            return "png";
+        }
+        if (n >= 3 && (h[0] & 0xFF) == 0xFF && (h[1] & 0xFF) == 0xD8 && (h[2] & 0xFF) == 0xFF) {
+            return "jpeg";
+        }
+        if (n >= 6 && h[0] == 'G' && h[1] == 'I' && h[2] == 'F') {
+            return "gif";
+        }
+        if (n >= 12 && h[0] == 'R' && h[1] == 'I' && h[2] == 'F' && h[3] == 'F'
+                && h[8] == 'W' && h[9] == 'E' && h[10] == 'B' && h[11] == 'P') {
+            return "webp";
+        }
+        if (n >= 12 && h[4] == 'f' && h[5] == 't' && h[6] == 'y' && h[7] == 'p') {
+            String brand = new String(h, 8, Math.min(4, n - 8));
+            if (brand.startsWith("heic") || brand.startsWith("heix") || brand.startsWith("mif1")) {
+                return "heic/avif(不支持)";
+            }
+            return "isobmff";
+        }
+        if (n >= 2 && h[0] == 0x42 && h[1] == 0x4D) {
+            return "bmp";
+        }
+        if (n == 0) {
+            return "空文件";
+        }
+        return "未知(n=" + n + ")";
     }
 
     /** 手工兜底：parseResult 为空时自己从 clipData / data 里取，去重。 */
