@@ -4375,7 +4375,7 @@ public class MainActivity extends Activity {
      *
      * <p>用 {@link WebChromeClient.FileChooserParams#createIntent()} 而不是手写：
      * 它会把 input 的 accept 翻译成 MIME/扩展名过滤、带上 multiple 与读权限标志。
-     * 手写版本一律 {@code */*} 且不管 accept，用户在选择器里能选到任何文件，
+     * 手写版本一律通配 MIME 且不管 accept，用户在选择器里能选到任何文件，
      * 选完才发现类型不对——排除这类「选了但页面不认」的输入。</p>
      *
      * <p>createIntent() 可能抛异常（老内核、定制 ROM），调用方有兜底。</p>
