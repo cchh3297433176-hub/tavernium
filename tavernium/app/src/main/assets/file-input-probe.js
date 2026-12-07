@@ -129,6 +129,15 @@
             if (!input || input.__tkFileProbe) return;
             input.__tkFileProbe = 1;
             var before = 0;
+            // 捕获阶段先跑：同名检测要在酒馆自己的 change 处理之前完成。
+            // 用户选「不导入」时把 files 清空，酒馆读到 files.length === 0
+            // 会静默 return——正好是我们要的「这次不导」。
+            // 只对角色导入入口生效，别影响背景图、头像那些上传。
+            if (input.id === 'character_import_file') {
+                input.addEventListener('change', function () {
+                    nameExistsInImportedFiles(input);
+                }, true);
+            }
             input.addEventListener('change', function () {
                 var current = input.files ? input.files.length : 0;
                 var prev = before;
@@ -141,6 +150,104 @@
                 }, MIN_WAIT_MS);
             }, false);
         } catch (e) {
+        }
+    }
+
+    /**
+     * 从角色列表 DOM 读出已存在的角色名。
+     *
+     * <p>{@code window.characters} 没有暴露到全局，只能从列表 DOM 拿。
+     * 每个角色卡是 {@code .character_select}，名字在 {@code .ch_name}；
+     * {@code .avatar} 的 title 里还带着 {@code File: xxx.png}，用它比名字更准。</p>
+     *
+     * <p>列表分页时只有当前页在 DOM 里，所以可能漏判——漏了也只是不提示，
+     * 不会误拦，风险可控。</p>
+     */
+    function existingCharacterNames() {
+        var names = [];
+        try {
+            var nodes = document.querySelectorAll(
+                '#rm_print_characters_block .character_select');
+            for (var i = 0; i < nodes.length; i++) {
+                var node = nodes[i];
+                try {
+                    var title = node.querySelector('.avatar');
+                    var t = title && title.getAttribute ? title.getAttribute('title') : null;
+                    if (t) {
+                        var m = String(t).match(/File:\s*(.+?)\.png/i);
+                        if (m && m[1]) {
+                            names.push(m[1].trim());
+                            continue;
+                        }
+                    }
+                    var nameEl = node.querySelector('.ch_name');
+                    if (nameEl && nameEl.textContent) {
+                        names.push(String(nameEl.textContent).trim());
+                    }
+                } catch (e) {
+                }
+            }
+        } catch (e) {
+        }
+        return names;
+    }
+
+    /**
+     * 选中的文件里有没有和现有角色重名的；有就弹窗问要不要继续。
+     *
+     * <p>返回 true 表示继续导入；false 表示用户选了取消，调用方已经清空 files。</p>
+     *
+     * <p>酒馆本身遇到重名不会询问，只在服务端自动加后缀（卢西安 → 卢西安1），
+     * 静默多出一张卡。这里补上询问。</p>
+     */
+    function nameExistsInImportedFiles(input) {
+        try {
+            var files = input.files || [];
+            if (files.length === 0) return true;
+            var existing = existingCharacterNames();
+            if (existing.length === 0) return true;
+            var hits = [];
+            for (var i = 0; i < files.length && i < 8; i++) {
+                var name = String(files[i].name || '')
+                    .replace(/\.(png|json|yaml|yml|charx|byaf)$/i, '');
+                if (!name) continue;
+                for (var j = 0; j < existing.length; j++) {
+                    if (existing[j] === name) {
+                        hits.push(name);
+                        break;
+                    }
+                }
+            }
+            if (hits.length === 0) return true;
+            var msg = '已存在同名角色：' + hits.join('、')
+                + '\n\n继续导入会多出一张新卡（文件名会自动加后缀），不会覆盖原来那张。'
+                + '\n\n要导入吗？';
+            var ok = true;
+            try {
+                ok = typeof confirm === 'function' ? confirm(msg) : true;
+            } catch (e) {
+                ok = true;
+            }
+            if (ok) {
+                console.log('[tk-file] duplicate confirmed: ' + hits.join(','));
+                return true;
+            }
+            // 用户选了不导入：清空 files，酒馆的 change 处理会静默跳过
+            try {
+                input.value = '';
+            } catch (e) {
+            }
+            try {
+                if (typeof DataTransfer === 'function') {
+                    input.files = new DataTransfer().files;
+                }
+            } catch (e) {
+            }
+            notify('已取消导入：' + hits.join('、') + '（同名角色还在）');
+            console.log('[tk-file] duplicate cancelled: ' + hits.join(','));
+            return false;
+        } catch (e) {
+            return true;
         }
     }
 

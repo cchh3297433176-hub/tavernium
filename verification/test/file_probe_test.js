@@ -36,21 +36,44 @@ function makeWindow() {
     const logs = [];
     const inputs = [];
     const pending = [];
+    const cards = [];   // 角色列表 DOM 模拟：每项 {name, avatarFile}
 
     function makeInput(id) {
         const listeners = [];
         return {
             id,
             files: [],
+            value: '',
             __tkFileProbe: undefined,
             addEventListener(type, fn) { listeners.push({type, fn}); },
             fireChange() { listeners.filter((l) => l.type === 'change').forEach((l) => l.fn({})); }
         };
     }
 
+    /** 模拟 #rm_print_characters_block 里的一个角色卡节点。 */
+    function makeCard(name, avatarFile) {
+        const nameEl = {textContent: name};
+        const avatarEl = {
+            getAttribute(k) {
+                return k === 'title' ? '[Character] ' + name + '\nFile: ' + (avatarFile || name + '.png') : null;
+            }
+        };
+        return {
+            querySelector(sel) {
+                if (sel === '.avatar') return avatarEl;
+                if (sel === '.ch_name') return nameEl;
+                return null;
+            }
+        };
+    }
+
     const document = {
         documentElement: {},
-        querySelectorAll(sel) { return sel.indexOf('file') >= 0 ? inputs.slice() : []; }
+        querySelectorAll(sel) {
+            if (sel.indexOf('character_select') >= 0) return cards.slice();
+            if (sel.indexOf('file') >= 0) return inputs.slice();
+            return [];
+        }
     };
 
     const win = {
@@ -100,17 +123,27 @@ function makeWindow() {
         inputs.push(input);
         return input;
     };
+    win.__addCard = function (name, avatarFile) {
+        cards.push(makeCard(name, avatarFile));
+        return cards[cards.length - 1];
+    };
+    win.__cards = cards;
     return win;
 }
 
-function install(win) {
+function install(win, options) {
+    const opts = options || {};
     const sandbox = {
         window: win,
         document: win.document,
         console: win.console,
         MutationObserver: win.MutationObserver,
         setTimeout: win.setTimeout,
-        bridge: {notify: (t) => win.__notified.push(t)}
+        bridge: {notify: (t) => win.__notified.push(t)},
+        // 同名确认用原生 confirm；测试里用可控的返回值
+        confirm: opts.confirm || (() => true),
+        // 取消导入时用 DataTransfer 清空 files
+        DataTransfer: function () { this.files = []; }
     };
     vm.runInNewContext(probeCode, sandbox);
     return sandbox;
@@ -294,6 +327,63 @@ function install(win) {
                 win4.__flushLong();
                 check('请求已发出时不报「没发请求」',
                     win4.__notified.length === before);
+
+                // ============ 12. 同名角色：弹窗询问 ============
+                // 酒馆遇到重名不会问，只自动加后缀（卢西安 → 卢西安1）。
+                {
+                    const w = makeWindow();
+                    w.__addCard('卢西安');
+                    w.__addCard('鲸');
+                    const input = w.__addInput('character_import_file');
+                    let asked = null;
+                    install(w, {
+                        confirm(msg) { asked = msg; return false; }
+                    });
+                    input.files = [{name: '卢西安.png', size: 4096, type: 'image/png'}];
+                    input.fireChange();
+                    check('同名角色会弹窗询问', asked !== null);
+                    check('询问里带上了重名角色名', /卢西安/.test(String(asked)));
+                    check('取消后 files 被清空', input.files.length === 0);
+                    check('取消后有提示', w.__notified.some((t) => /取消导入/.test(t)));
+                }
+
+                // ============ 13. 同名但用户选「要导入」 ============
+                {
+                    const w = makeWindow();
+                    w.__addCard('卢西安');
+                    const input = w.__addInput('character_import_file');
+                    install(w, { confirm: () => true });
+                    input.files = [{name: '卢西安.png', size: 4096, type: 'image/png'}];
+                    input.fireChange();
+                    check('确认导入后 files 保持不变', input.files.length === 1);
+                }
+
+                // ============ 14. 不同名不打扰 ============
+                {
+                    const w = makeWindow();
+                    w.__addCard('鲸');
+                    w.__addCard('江悬');
+                    const input = w.__addInput('character_import_file');
+                    let asked = null;
+                    install(w, { confirm(m) { asked = m; return true; } });
+                    input.files = [{name: '卢西安.png', size: 4096, type: 'image/png'}];
+                    input.fireChange();
+                    check('不同名不弹窗', asked === null);
+                    check('不同名 files 保持不变', input.files.length === 1);
+                }
+
+                // ============ 15. 只对角色导入入口生效 ============
+                {
+                    const w = makeWindow();
+                    w.__addCard('卢西安');
+                    const bg = w.__addInput('add_bg_button');
+                    let asked = null;
+                    install(w, { confirm(m) { asked = m; return true; } });
+                    bg.files = [{name: '卢西安.png', size: 4096, type: 'image/png'}];
+                    bg.fireChange();
+                    check('背景图上传不同名询问', asked === null);
+                }
+
                 console.log('PASSED: ' + passed + ' FAILED: ' + failed);
                 if (failed > 0) process.exit(1);
             });
