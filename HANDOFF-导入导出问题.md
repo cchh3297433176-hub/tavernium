@@ -56,14 +56,54 @@ $node = "C:\Users\Administrator\.dsh\dsh-runtimes\dsh-primary-runtime\dependenci
 
 ## 问题一：导出正则没反应
 
-> **状态：根因已找到，whale.19 修复，等待真机复测。**
+> **状态：根因已找到，whale.21 修复，等待真机复测。**
 >
-> 真机自检（whale.17）结果：`pageOrigin` 与服务器 origin 一致，
-> `blobHook` / `fileProbe` / `rafHook` / `errHook` / `hb` 全为 true，
-> `anchorPatched` / `docClickHooked` / `hasBridge` 全为 true。
-> **所以「注入没跑」这个假设是错的，钩子确实装上了。**
+> ### 决定性证据（真机日志，whale.19）
 >
-> 真正的原因在酒馆的 `download()` 写法本身（`public/scripts/utils.js:405`）：
+> 用户导出的 `tavernium-logs-1207-1915.zip` 里，导出连报 10 次：
+>
+> ```
+> W/WebConsole: [tk-dl] 导出: 原生接口不可用 @:37
+> ```
+>
+> 而且**一个 Toast 都没有**——因为 `fail()` 里的 `bridge.notify` 走的也是同一个桥。
+> 用户看到的就是「点了完全没反应」。
+>
+> 「原生接口不可用」只来自一处：`canSave()` 拿不到 `window.TavernKeep.saveBlob`。
+> **所以钩子在跑，但原生桥对象不存在。**
+>
+> ### 关键对照实验
+>
+> 用户发现「导出日志」能成功写进下载目录，而正则导出不行。这两条是完全不同的路：
+>
+> | 路径 | 实现 | 结果 |
+> |---|---|---|
+> | 导出日志（菜单） | 原生 Java 直接写 `下载/SillyTavern/` | **成功** |
+> | 正则导出（页面） | `a.click()` → 钩子 → `bridge.saveBlob()` → 原生 | **失败** |
+>
+> 前者证明存储、权限、目录、写文件全都正常，问题精确落在「JS → 原生」这一跳。
+>
+> ### 桥为什么丢了
+>
+> `createWebView` 里 `addJavascriptInterface` 装了一次，而
+> `onPageStarted` 每次又按文档来源 add 或 remove 一遍。Android 对**同名接口重复
+> `addJavascriptInterface`**、以及**`removeJavascriptInterface` 之后再 add 同名**，
+> 都可能让渲染进程里的接口对象失效——`window.TavernKeep` 直接不存在，
+> 而且完全不报错。
+>
+> ### 修法（whale.21）
+>
+> - `ensureBridge()`：用 `bridgeWebView` 字段保证同一个 WebView **只 add 一次**
+> - `onPageStarted` 只调 `ensureBridge`（幂等），**永不 remove**
+> - `onRenderProcessGone` / `onDestroy` 销毁 WebView 时才 `markBridgeGone` 清登记
+> - 安全性不变：接口方法全部校验 `isTrustedPage(token)`，token 是每次导航重新生成的
+>   32 字节随机数，只存在同源顶层文档的注入闭包，`beginDocument` 一导航就清旧 token
+> - 注入串执行时探测桥，缺失就 `console.error '[tk-dl] BRIDGE MISSING ...'`
+> - `fail()` 在桥不可用时退回 `alert()`，不依赖原生接口也能让用户看见
+>
+> ### 顺带修掉的另一个真 bug
+>
+> 酒馆的 `download()`（`public/scripts/utils.js:405`）：
 >
 > ```js
 > a.href = URL.createObjectURL(file);
@@ -72,17 +112,10 @@ $node = "C:\Users\Administrator\.dsh\dsh-runtimes\dsh-primary-runtime\dependenci
 > URL.revokeObjectURL(a.href);   // ← 同一帧、同步、紧跟着就释放
 > ```
 >
-> 我们的钩子在 `click` 里用 `FileReader` **异步**读 blob。等 `onload` 触发时，
-> `revokeObjectURL` 早就执行完了，blob 已被释放，读出来是空。
-> 退回 `fetch(blobUrl)` 更是一定失败（URL 已失效）。失败又被 `catch` 吞掉，
-> 于是表现为「点了完全没反应」。
->
-> 修法：在 `URL.createObjectURL` **被调用的那一刻**就同步把字节读出来
-> （XHR + `async=false`，同一帧内唯一可行的办法），挂到 blob 对象的 `__tkB64` 上。
-> 点击时直接用预读结果，不依赖 blob 是否还活着。>4MB 跳过预读走异步路径。
-> 同时补了 `reader.onerror` 和完整的 anchor.click 追踪日志，不再有静默分支。
->
-> 回归测试：`download_hook_test.js` 新增「click 后同帧 revoke 仍能导出」（19 条全过）。
+> 钩子在 `click` 里用 `FileReader` **异步**读 blob，等 `onload` 时 blob 已被释放，
+> 读出来是空。现在改成在 `createObjectURL` 那一刻用**同步 XHR**（`async=false`）预读，
+> 结果挂在 blob 对象的 `__tkB64` 上，点击直接用。
+> `download_hook_test.js` 新增「click 后同帧 revoke 仍能导出」回归。
 
 用户操作：酒馆里点「正则」→ 点某个脚本的导出 → 期望弹出保存，实际**什么都没发生**，
 下载目录也没有文件，不报错。
@@ -279,7 +312,8 @@ assets/reply-notifications.js 3727
 | whale.14 | `__tkBlobHooked` 短路时换新凭证；失败一律弹 Toast | 用户反馈仍无反应 |
 | whale.16 | `allowContentAccess(true)`、`createIntent()`、`parseResult`、导入探针 | 仍无反应，但探针在包里 |
 | whale.17 | 加「钩子自检」、补 `READ_MEDIA_IMAGES` 权限 | 自检证明钩子全装上了 |
-| **whale.19** | **同步预读 blob（绕开 revoke 竞态）；导入成功/同名提示；lastPick 记录** | **待真机复测** |
+| whale.19 | 同步预读 blob（绕开 revoke 竞态）；导入成功/同名提示；lastPick 记录 | 日志证明桥 NA，导出报「原生接口不可用」 |
+| **whale.21** | **`ensureBridge()`：原生桥只装一次、永不移除；桥缺失探测；fail 退回 alert** | **待真机复测** |
 
 ---
 
@@ -333,10 +367,14 @@ assets/reply-notifications.js 3727
 
 ## 一句话总结
 
-**导出：已找到根因并修复。** 酒馆的 `download()` 在 `a.click()` 之后**同一帧同步**
-调用 `revokeObjectURL`，而我们的钩子用 `FileReader` 异步读 blob，读的时候 blob 已被释放。
-whale.19 改成在 `createObjectURL` 时就同步预读字节。
+**导出：根因已锁定并修复（whale.21）。** 不是钩子写错、也不是 revoke 竞态那一层——
+真机日志证明 `window.TavernKeep` 根本不存在（连报 `原生接口不可用`，连 Toast 都弹不出）。
+原因是 `createWebView` 和 `onPageStarted` 对同名接口重复 add/remove，
+Android 上会让渲染进程里的接口对象失效。现改为只装一次、永不移除。
 
-**导入：机制已查清，缺最后一块证据。** 酒馆成功后调的是 `char_import_no_toast`
-（它自己不弹提示），失败路径有两处静默 `return`。已补成功/同名提示和 `lastPick` 记录。
-复测时请把「钩子自检」里的 `lastPick` 发出来，那里写着页面到底拿到了什么。
+**对照实验是最有价值的一条：** 用户发现「导出日志」能成功写进下载目录，
+而正则导出不行。前者是原生 Java 直写、不经过 JS 桥，后者要经过。
+这一条把范围从「整个应用/存储/权限」压缩到「JS → 原生这一跳」。
+
+**导入：机制已查清，等 whale.21 复测。** 酒馆成功后调 `char_import_no_toast`
+（自己不弹提示），失败有两处静默 `return`。已补成功/同名提示和 `lastPick` 记录。
