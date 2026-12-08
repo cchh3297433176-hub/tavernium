@@ -50,6 +50,8 @@ public class CacheManagerTest {
         testEmptySrcInterception();
         testGzipTransparent();
         testPrefetchDedupAndBoundedPool();
+        testResourceCompatibilityMode();
+        testRejectedPrefetchReleasesUrl();
         testNegativeCacheStopsRetryStorm();
         testClearCache();
         testFetchStreamIsTrulyStreamed();
@@ -603,9 +605,47 @@ public class CacheManagerTest {
         queueField.setAccessible(true);
         LinkedBlockingQueue<Runnable> q = (LinkedBlockingQueue<Runnable>) queueField.get(exec);
         eq("队列容量上限", 64, q.remainingCapacity() + q.size());
-        check("拒绝策略为丢弃（不阻塞网络线程）",
-                exec.getRejectedExecutionHandler() instanceof ThreadPoolExecutor.DiscardPolicy);
+        check("拒绝策略抛出异常（由提交方清理登记，不阻塞网络线程）",
+                exec.getRejectedExecutionHandler() instanceof ThreadPoolExecutor.AbortPolicy);
         server.stop();
+    }
+
+    private static void testResourceCompatibilityMode() throws Exception {
+        CacheManager cm = newCacheManager();
+        section("资源兼容模式：绕过自建响应及预取");
+        String hit = "https://compat-test.invalid/cached.js";
+        String miss = "https://compat-test.invalid/missing.png";
+        writeFile(new File(realCacheDir(), fileName(cm, hit)),
+                "var compat = true;".getBytes(StandardCharsets.UTF_8));
+        WebResourceResponse normal = cm.intercept(hit, "UA", "", "", false);
+        check("默认仍使用自建缓存", normal != null);
+        if (normal != null) normal.data.close();
+
+        cm.markSlowHost("compat-test.invalid");
+        cm.setResourceCompatibilityMode(true);
+        check("兼容模式绕过已命中缓存", cm.intercept(hit, "UA", "", "", true) == null);
+        check("兼容模式绕过慢主机空响应", cm.intercept(miss, "UA", "", "", true) == null);
+        cm.prefetch(miss, "UA", "", "");
+        check("兼容模式不登记后台预取", inFlightOf(cm).isEmpty());
+
+        cm.setResourceCompatibilityMode(false);
+        WebResourceResponse restored = cm.intercept(hit, "UA", "", "", false);
+        check("关闭兼容模式恢复原缓存", restored != null);
+        if (restored != null) restored.data.close();
+        cm.clearSlowHost("compat-test.invalid");
+        cm.shutdown();
+    }
+
+    private static void testRejectedPrefetchReleasesUrl() throws Exception {
+        CacheManager cm = newCacheManager();
+        section("预取被拒绝时释放 inFlight");
+        // 已关闭的线程池一定拒绝任务，与队列满走同一个拒绝处理路径。
+        cm.shutdown();
+        String url = "https://reject-test.invalid/rejected.png";
+        cm.prefetch(url, "UA", "", "");
+        check("拒绝后无残留 URL", !inFlightOf(cm).contains(url));
+        check("拒绝不影响页面自身请求", cm.intercept(url, "UA", "", "", true) == null);
+        check("拦截入口拒绝后也无残留", !inFlightOf(cm).contains(url));
     }
 
     private static void testNegativeCacheStopsRetryStorm() throws Exception {

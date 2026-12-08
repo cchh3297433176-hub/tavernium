@@ -149,6 +149,7 @@ public class MainActivity extends Activity {
     private static final String PREF_USER = "basic_auth_user";
     private static final String PREF_PERF_MONITOR = "perf_monitor";
     private static final String PREF_VERBOSE_LOG = "verbose_log";
+    private static final String PREF_RESOURCE_COMPAT = "resource_compatibility_mode";
     private static final String PREF_FRAME_RATE = "frame_rate_limit";
     private static final String PREF_REPLY_NOTIFICATIONS = "reply_notifications";
     /** jsDelivr 加速：开启后用第三方镜像替换 cdn.jsdelivr.net（仅静态资源）。 */
@@ -436,6 +437,9 @@ public class MainActivity extends Activity {
         warmUpDns(this.serverUrl);
         this.cacheManager = new CacheManager(this);
         this.cacheManager.setCredentialOrigin(this.serverUrl);
+        boolean resourceCompat = this.prefs.getBoolean(PREF_RESOURCE_COMPAT, false);
+        this.cacheManager.setResourceCompatibilityMode(resourceCompat);
+        PerfLog.i(TAG, "resource compatibility mode=" + resourceCompat);
         // 窗口装饰只影响观感（全屏、挖孔、状态栏、常亮）。任何一款 ROM 在这些调用上
         // 抛异常都不该让应用打不开——2.0.9 的启动闪退就是 getInsetsController 空指针。
         try {
@@ -3502,7 +3506,10 @@ public class MainActivity extends Activity {
                 "钩子自检（看注入到底跑没跑）",
                 "网络：清空不可达域名",
                 batteryWhitelisted ? "电池优化：已加入白名单（点击查看）"
-                        : "电池优化：受限（点击加入白名单）"
+                        : "电池优化：受限（点击加入白名单）",
+                this.prefs.getBoolean(PREF_RESOURCE_COMPAT, false)
+                        ? "资源兼容模式：开（点击关闭）"
+                        : "资源兼容模式：关（点击开启）"
         };
         new AlertDialog.Builder(this)
                 .setTitle("调试与诊断")
@@ -3559,8 +3566,31 @@ public class MainActivity extends Activity {
             case 7:
                 openBatteryOptimizationSettings();
                 return;
+            case 8:
+                showResourceCompatibilityDialog();
+                return;
             default:
         }
+    }
+
+    /** 不自动刷新，避免用户正在生成的回复或未保存输入丢失。 */
+    private void showResourceCompatibilityDialog() {
+        final boolean enable = !this.prefs.getBoolean(PREF_RESOURCE_COMPAT, false);
+        new AlertDialog.Builder(this)
+                .setTitle(enable ? "开启资源兼容模式" : "关闭资源兼容模式")
+                .setMessage(enable
+                        ? "图片、字体、样式和脚本交给 WebView 原生加载，停用自建资源缓存、预取、镜像和不可达域名拦截。其他功能不变。请在生成结束后手动刷新页面测试。"
+                        : "恢复自建资源缓存和预取等机制。请在生成结束后手动刷新页面。")
+                .setPositiveButton(enable ? "开启" : "关闭", (dialog, which) -> {
+                    this.prefs.edit().putBoolean(PREF_RESOURCE_COMPAT, enable).apply();
+                    if (this.cacheManager != null) {
+                        this.cacheManager.setResourceCompatibilityMode(enable);
+                    }
+                    PerfLog.i(TAG, "resource compatibility mode=" + enable);
+                    Toast.makeText(this, "设置已保存，请在空闲时刷新页面", Toast.LENGTH_LONG).show();
+                })
+                .setNegativeButton("取消", null)
+                .show();
     }
 
     /**

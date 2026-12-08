@@ -95,6 +95,12 @@ public class CacheManager {
     private final File cacheDir;
     private final Object lock = new Object();
     private final ExecutorService prefetchExecutor;
+    /** 诊断模式：资源请求完全交还 WebView，不使用自建缓存、镜像或慢主机快速失败。 */
+    private volatile boolean resourceCompatibilityMode;
+
+    public void setResourceCompatibilityMode(boolean enabled) {
+        this.resourceCompatibilityMode = enabled;
+    }
     private final android.content.SharedPreferences netPrefs;
     /** 正在预取中的 URL，用于去重。 */
     private final Set<String> inFlight = ConcurrentHashMap.newKeySet();
@@ -193,7 +199,7 @@ public class CacheManager {
             Log.w(TAG, "cannot create cache dir: " + dir.getAbsolutePath());
         }
         this.currentSize.set(scanSize());
-        // 有界线程池：core=1 允许空闲后回收线程，峰值 3；队列满走 DiscardPolicy，
+        // 有界线程池：core=1，峰值 3；队列满抛出拒绝异常，由提交方清理 inFlight，
         // 保证预取永远不反向拖慢页面加载。
         this.prefetchExecutor = new ThreadPoolExecutor(
                 1, PREFETCH_THREADS, 30L, TimeUnit.SECONDS,
@@ -209,7 +215,7 @@ public class CacheManager {
                         return t;
                     }
                 },
-                new ThreadPoolExecutor.DiscardPolicy());
+                new ThreadPoolExecutor.AbortPolicy());
         this.netPrefs = context.getSharedPreferences(PREFS_NET, Context.MODE_PRIVATE);
         loadSlowHosts();
     }
@@ -617,6 +623,10 @@ public class CacheManager {
      */
     public WebResourceResponse intercept(String url, String userAgent, String user, String pass,
                                         boolean allowPrefetch, boolean wantsImage) {
+        if (resourceCompatibilityMode) {
+            PerfMonitor.count("intercept.compat.bypass");
+            return null;
+        }
         // 分段埋点：定位热路径里到底哪一步在吃 CPU（解析 / MD5 / 打开流）
         long t0 = System.nanoTime();
         String ext = cacheableExtension(url);
@@ -711,6 +721,9 @@ public class CacheManager {
      */
     public void prefetch(final String url, final String userAgent,
                          final String user, final String pass) {
+        if (resourceCompatibilityMode) {
+            return;
+        }
         String ext = cacheableExtension(url);
         if (ext == null || isNegativelyCached(url)) {
             return;
@@ -728,7 +741,9 @@ public class CacheManager {
                 @Override
                 public void run() {
                     try {
-                        doPrefetch(url, ext, userAgent, user, pass);
+                        if (!resourceCompatibilityMode) {
+                            doPrefetch(url, ext, userAgent, user, pass);
+                        }
                     } catch (Exception e) {
                         noteFailure(url);
                         if (isConnectivityFailure(e)) {
@@ -740,8 +755,9 @@ public class CacheManager {
                 }
             });
         } catch (RejectedExecutionException e) {
-            // 队列已满：放弃这次预取，不影响页面本身加载
+            // 队列已满或已关闭：放弃预取并释放去重登记，不影响页面加载。
             inFlight.remove(url);
+            PerfMonitor.count("prefetch.rejected");
         }
     }
 
