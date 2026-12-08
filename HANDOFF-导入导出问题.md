@@ -14,9 +14,7 @@ SillyTavern 的 Android WebView 壳，叫 Tavernium。上游 `flashsky1024/taver
 工作区 `tavernium-src/`。改的只有壳层，不改酒馆前端。
 
 - 包名 `io.github.flashsky1024.tavernium.debug`，桌面显示「Tavernium Dev」
-- 服务器 `https://st.xiaowanzi.top`（nginx + basic auth，`tavern` / `ecRT7pdXbi`）
-- 酒馆本体在 **快快云 kk-tavern**（`202.140.142.109`），SillyTavern 1.19.1，端口 `127.0.0.1:8001`
-- 腾讯云 `43.142.9.188` 只做 nginx 转发 + SSH 隧道（`st-dedicated-relay`，`-L 28001:127.0.0.1:8001`），**上面没有酒馆**
+- 云酒馆地址、登录凭据及部署信息请从私有运维记录获取。
 
 ### 怎么改、怎么发版
 
